@@ -20,27 +20,60 @@ class Namespace(Mapping[str, T], Generic[T]):
     Attribute access can never shadow a key: Python resolves real attributes
     and methods (``keys``, ``get``, ...) before ``__getattr__`` runs, so a key
     with one of those names is reachable only through ``ns["keys"]``.
+
+    A miss is the common case for callers that probe several namespaces
+    (``classes.get(name) or structs.get(name)``), so the ``::Foo`` fallback is
+    answered from an index of key tails built on the first miss, not by scanning
+    every key: a dump can hold tens of thousands of classes.
     """
 
-    __slots__ = ("_data", "_label")
+    __slots__ = ("_data", "_label", "_tails")
 
     def __init__(self, data: Mapping[str, T] | None = None, *, label: str = "namespace") -> None:
         object.__setattr__(self, "_data", dict(data) if data else {})
         object.__setattr__(self, "_label", label)
+        object.__setattr__(self, "_tails", None)     # tail after a "::" -> the keys ending in it; built on the first miss
+
+    def _index(self) -> dict[str, list[str]]:
+        """Every tail that follows a ``::`` in a key, mapped to the keys ending in it (data order).
+
+        ``A::B::C`` is listed under ``B::C`` and ``C``; overlapping separators count as
+        ``str.endswith`` would see them (``A:::B`` under ``:B`` and ``B``). The mapping is
+        read-only, so this is built once; two threads building it at once store equal dicts.
+        """
+        tails: dict[str, list[str]] = {}
+        for k in self._data:
+            pos = k.find("::")
+            while pos >= 0:
+                tails.setdefault(k[pos + 2:], []).append(k)
+                pos = k.find("::", pos + 1)
+        object.__setattr__(self, "_tails", tails)
+        return tails
+
+    def _find(self, key: str):
+        """The value for ``key`` (verbatim, else the unique key ending in ``::key``) or ``_MISSING``;
+        ``KeyError`` when several keys end in it."""
+        data = self._data
+        if key in data:
+            return data[key]
+        suffix = "::" + key          # a non-str key fails here, as it always did
+        tails = self._tails
+        if tails is None:            # not "not tails": an empty index is built too, and kept
+            tails = self._index()
+        candidates = tails.get(suffix[2:])
+        if candidates is None:
+            return _MISSING
+        if len(candidates) == 1:
+            return data[candidates[0]]
+        raise KeyError(f"{key!r} is ambiguous in {self._label}; candidates: {sorted(candidates)}")
 
     # -- mapping protocol ---------------------------------------------------
 
     def __getitem__(self, key: str) -> T:
-        data = self._data
-        if key in data:
-            return data[key]
-        suffix = "::" + key
-        candidates = [k for k in data if k.endswith(suffix)]
-        if len(candidates) == 1:
-            return data[candidates[0]]
-        if candidates:
-            raise KeyError(f"{key!r} is ambiguous in {self._label}; candidates: {sorted(candidates)}")
-        raise KeyError(f"{key!r} not found in {self._label}")
+        found = self._find(key)
+        if found is _MISSING:
+            raise KeyError(f"{key!r} not found in {self._label}")
+        return found
 
     def __iter__(self) -> Iterator[str]:
         return iter(self._data)
@@ -51,13 +84,10 @@ class Namespace(Mapping[str, T], Generic[T]):
     def __contains__(self, key: object) -> bool:
         if not isinstance(key, str):
             return False
-        if key in self._data:
-            return True
         try:
-            self[key]
-        except KeyError:
+            return self._find(key) is not _MISSING
+        except KeyError:        # ambiguous: no single answer
             return False
-        return True
 
     @overload
     def get(self, key: str) -> T | None: ...
@@ -66,9 +96,10 @@ class Namespace(Mapping[str, T], Generic[T]):
 
     def get(self, key: str, default=None):  # type: ignore[override]
         try:
-            return self[key]
-        except KeyError:
+            found = self._find(key)
+        except KeyError:        # ambiguous: no single answer
             return default
+        return default if found is _MISSING else found
 
     # -- attribute access ---------------------------------------------------
 
