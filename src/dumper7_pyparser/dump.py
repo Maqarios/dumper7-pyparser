@@ -24,8 +24,8 @@ class Dump:
     ``dump.offsets.OFFSET_GWORLD``          -> ``int``
     """
 
-    __slots__ = ("_observed_alignments", "_observed_sizes", "_pairs", "classes", "enums", "functions", "info", "offsets",
-                 "source", "structs")
+    __slots__ = ("_families", "_observed_alignments", "_observed_sizes", "_pairs", "_subclasses", "classes", "enums", "functions",
+                 "info", "offsets", "source", "structs")
 
     def __init__(
         self,
@@ -53,6 +53,8 @@ class Dump:
         self._observed_sizes: dict[str, int | None] | None = None
         self._observed_alignments: dict[str, int] | None = None
         self._pairs: dict[tuple[TypeRef, TypeRef, int], Struct] = {}
+        self._subclasses: dict[Struct, tuple[Struct, ...]] | None = None
+        self._families: dict[Struct, tuple[Struct, ...]] = {}
         for ns in (self.classes, self.structs):
             for struct in ns.values():
                 struct._dump = self
@@ -127,7 +129,7 @@ class Dump:
         (what a ``TMap`` slot holds) resolves to the synthetic struct of
         :meth:`pair_struct`, so a chain can continue into ``.Key`` / ``.Value``.
         """
-        if ref.name == "TPair" and len(ref.sub_types) >= 2 and not ref.is_pointer:
+        if ref.name == "TPair" and ref.is_pair:               # the name first: every other ref skips the property call
             return self.pair_struct(ref.sub_types[0], ref.sub_types[1])
         if ref.kind is TypeKind.CLASS:
             return self.classes.get(ref.name) or self.structs.get(ref.name)
@@ -159,6 +161,57 @@ class Dump:
             cached = Struct(name, TypeKind.STRUCT, layout.size, (), members, _dump=self)
             self._pairs[(key, value, pointer_size)] = cached
         return cached
+
+    def subclasses(self, struct: Struct) -> tuple[Struct, ...]:
+        """The classes and structs of this dump whose first parent resolves to ``struct``.
+
+        Classes first, then structs, each kind in dump order. A parent name that is missing or
+        ambiguous makes its class a root (listed under nothing); a class that resolves to itself
+        as its parent is not listed. ``()`` for a leaf and for a struct this dump does not hold.
+        The index is built on the first call.
+        """
+        return self._subclass_index().get(struct, ())
+
+    def _subclass_index(self) -> dict[Struct, tuple[Struct, ...]]:
+        """Parent -> its direct subclasses, built in one pass on first use."""
+        index = self._subclasses
+        if index is None:
+            lists: dict[Struct, list[Struct]] = {}
+            for ns in (self.classes, self.structs):
+                for c in ns.values():
+                    if c.parents:
+                        parent = self.find_struct(c.parents[0])
+                        if parent is not None and parent is not c:
+                            lists.setdefault(parent, []).append(c)
+            index = {parent: tuple(subs) for parent, subs in lists.items()}
+            self._subclasses = index
+        return index
+
+    def family(self, struct: Struct) -> tuple[Struct, ...]:
+        """``struct`` and everything deriving from it, in a fixed order that is part of the contract.
+
+        Start with ``[struct]``; repeatedly take the last struct not yet expanded and append its
+        :meth:`subclasses` as a block. ``A>{B, C}, B>{D}, C>{E}`` gives ``(A, B, C, E, D)``.
+        Every struct appears once, so a parent cycle ends. ``(struct,)`` for a leaf and for a
+        struct this dump does not hold.
+        """
+        fams = self._families
+        cached = fams.get(struct)
+        if cached is not None:
+            return cached
+        index = self._subclass_index()
+        if struct not in index:
+            return (struct,)
+        out, stack, seen = [struct], [struct], {struct}
+        while stack:
+            for sub in index.get(stack.pop(), ()):
+                if sub not in seen:
+                    seen.add(sub)
+                    out.append(sub)
+                    stack.append(sub)
+        result = tuple(out)
+        fams[struct] = result
+        return result
 
     def _observe(self) -> tuple[dict[str, int | None], dict[str, int]]:
         """One pass over every own member: build and return the size and alignment tables together."""

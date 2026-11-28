@@ -23,6 +23,39 @@ def test_typeref_reference_and_short_arrays():
     assert TypeRef.from_raw(["int32"]).kind is TypeKind.DEFAULT
 
 
+def test_is_pair_table():
+    k, v = TypeRef("FName", TypeKind.STRUCT), TypeRef("AActor", TypeKind.CLASS, "*")
+    assert TypeRef("TPair", TypeKind.STRUCT, "", (k, v)).is_pair
+    assert not TypeRef("TPair", TypeKind.STRUCT, "*", (k, v)).is_pair
+    assert not TypeRef("TPair", TypeKind.STRUCT, "", (k,)).is_pair
+    assert not TypeRef("TPair", TypeKind.STRUCT).is_pair
+    assert TypeRef("TPair", TypeKind.STRUCT, "", (k, v, k)).is_pair
+    assert TypeRef("TPair", TypeKind.CLASS, "", (k, v)).is_pair
+    assert not TypeRef("TMap", TypeKind.CLASS, "", (k, v)).is_pair
+    assert not TypeRef("FVector", TypeKind.STRUCT).is_pair
+
+
+def test_typeref_pair_builds_the_tmap_slot_type():
+    k, v = TypeRef("FName", TypeKind.STRUCT), TypeRef("AActor", TypeKind.CLASS, "*")
+    pair = TypeRef.pair(k, v)
+    assert pair == TypeRef("TPair", TypeKind.STRUCT, "", (k, v))
+    assert pair.is_pair and pair.sub_types == (k, v)
+    assert str(pair) == "TPair<FName, AActor*>"
+
+
+def test_unqualified_takes_the_part_after_the_last_separator():
+    import dumper7_pyparser
+
+    assert dumper7_pyparser.unqualified("Pkg::X") == "X"
+    assert dumper7_pyparser.unqualified("A::B::C") == "C"
+    assert dumper7_pyparser.unqualified("X") == "X"
+    assert dumper7_pyparser.unqualified("") == ""
+    assert "unqualified" in dumper7_pyparser.__all__
+    from dumper7_pyparser.types import unqualified
+
+    assert unqualified("A::B::C") == "C"
+
+
 def test_typeref_accepts_bare_kind_letter():
     assert TypeRef("AActor", "C", "*") == TypeRef("AActor", TypeKind.CLASS, "*")
     assert TypeRef("X", "S", "", [TypeRef("int32")]).sub_types == (TypeRef("int32"),)

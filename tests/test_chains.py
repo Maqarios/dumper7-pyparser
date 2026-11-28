@@ -287,6 +287,18 @@ def test_tmap_slot_index(dump: Dump):
         chain(dump, "UWorld.ActorMap[3].Nope")
 
 
+def test_type_of_a_pair_ref_is_the_synthetic_pair_struct():
+    d = _model_dump(FA=[("Name", TypeRef("int32"), 0, 4)])
+    key, value = TypeRef("int32"), TypeRef("AActor", "C", "*")
+    assert d.type_of(TypeRef.pair(key, value)) is d.pair_struct(key, value)
+
+
+def test_set_element_layout_of_a_pair_gives_the_map_slot_stride(dump: Dump):
+    key, value = dump.classes.UWorld.ActorMap.type.sub_types
+    stride = chain(dump, "UWorld.ActorMap[3]").hops[1].stride
+    assert set_element_layout(dump, TypeRef.pair(key, value))[2] == stride == 24
+
+
 def test_tset_element_index():
     actor = TypeRef("AActor", "C", "*")
     d = _model_dump(

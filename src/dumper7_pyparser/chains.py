@@ -250,7 +250,7 @@ def alignment(dump: Dump, ref: TypeRef, pointer_size: int = 8, _seen: frozenset[
     """
     if ref.is_pointer:
         return pointer_size
-    if ref.name == "TPair" and len(ref.sub_types) >= 2:
+    if ref.is_pair:
         return pair_layout(dump, ref.sub_types[0], ref.sub_types[1], pointer_size).align
     if ref.name in SIMD_ALIGNED and not ref.sub_types:
         return SIMD_ALIGNED[ref.name]
@@ -321,7 +321,7 @@ def set_element_layout(dump: Dump, elem: TypeRef, pointer_size: int = 8) -> tupl
     two hash fields follow the value at the next multiple of 4 and the whole is padded to
     the value's alignment (the sparse array's free-list link, two int32, never exceeds
     it). ``size`` is the value's own size, the stride the distance between slots. For a
-    ``TMap`` pass ``TypeRef("TPair", TypeKind.STRUCT, "", (K, V))``.
+    ``TMap`` pass ``TypeRef.pair(K, V)``.
     """
     size = element_size(dump, elem, pointer_size)
     align = alignment(dump, elem, pointer_size)
@@ -444,7 +444,7 @@ def chain(dump: Dump, path: str, *, pointer_size: int = 8) -> Chain:
             if member.type.name == "TMap":
                 if len(member.type.sub_types) < 2:
                     raise ChainError(f"{struct.name}.{name} is {member.type}: no key/value types")
-                elem = TypeRef("TPair", TypeKind.STRUCT, "", member.type.sub_types[:2])
+                elem = TypeRef.pair(*member.type.sub_types[:2])
             else:
                 elem = member.type.sub_types[0]
             _, _, stride = set_element_layout(dump, elem, pointer_size)

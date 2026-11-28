@@ -281,3 +281,17 @@ def test_observed_tables_are_built_in_one_shared_pass_and_cached():
     d.observed_alignment("FFoo")
     d.observed_size("FNone")
     assert len(_CountingNamespace.calls) == before
+
+
+def test_package_version_matches_pyproject():
+    import re
+    from pathlib import Path
+
+    import dumper7_pyparser
+
+    pyproject = Path(__file__).parent.parent / "pyproject.toml"
+    if not pyproject.is_file():
+        pytest.skip("pyproject.toml is not next to the tests (installed copy)")
+    found = re.search(r'^version\s*=\s*"([^"]+)"', pyproject.read_text(encoding="utf-8"), re.MULTILINE)
+    assert found is not None, f"no version = \"...\" line in {pyproject}"
+    assert dumper7_pyparser.__version__ == found.group(1)

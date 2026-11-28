@@ -58,6 +58,18 @@ class TypeRef:
     def is_template(self) -> bool:
         return bool(self.sub_types)
 
+    @property
+    def is_pair(self) -> bool:
+        """A by-value ``TPair<K, V>``: the one template :meth:`Dump.type_of` resolves, to a synthetic struct
+        (:meth:`Dump.pair_struct`). The kind is not part of the rule."""
+        return self.name == "TPair" and len(self.sub_types) >= 2 and not self.is_pointer
+
+    @classmethod
+    def pair(cls, key: TypeRef, value: TypeRef) -> TypeRef:
+        """``TPair<key, value>`` by value, the element of a ``TMap<key, value>`` slot; what
+        :func:`dumper7_pyparser.chains.set_element_layout` takes for a map."""
+        return cls("TPair", TypeKind.STRUCT, "", (key, value))
+
     @classmethod
     def from_raw(cls, raw: Any, *, is_reference: bool = False) -> TypeRef:
         if not isinstance(raw, list) or not raw or not isinstance(raw[0], str):
@@ -83,3 +95,11 @@ class TypeRef:
         if self.is_reference:
             text += "&"
         return text
+
+
+def unqualified(name: str) -> str:
+    """The part of ``name`` after the last ``::``; a name without one is returned unchanged.
+
+    For plain ``Package::Name`` forms: a template's arguments are not parsed.
+    """
+    return name.rpartition("::")[2]
