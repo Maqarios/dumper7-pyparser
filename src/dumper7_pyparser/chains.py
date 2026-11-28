@@ -173,6 +173,14 @@ def parse_path(path: str) -> list[tuple[str, int | None, str | None]]:
     return tokens
 
 
+def _enum_size(dump: "Dump", ref: TypeRef) -> int | None:
+    """Size of the enum's underlying primitive; ``None`` when the dump lacks the enum or the type."""
+    enum = dump.enums.get(ref.name)
+    if enum is not None and enum.underlying_type in PRIMITIVE_SIZES:
+        return PRIMITIVE_SIZES[enum.underlying_type]
+    return None
+
+
 def element_size(dump: "Dump", ref: TypeRef, pointer_size: int = 8) -> int:
     """Byte size of one ``ref`` value, for array strides.
 
@@ -190,9 +198,9 @@ def element_size(dump: "Dump", ref: TypeRef, pointer_size: int = 8) -> int:
     if ref.name in PRIMITIVE_SIZES and not ref.sub_types:
         return PRIMITIVE_SIZES[ref.name]
     if ref.kind is TypeKind.ENUM:
-        enum = dump.enums.get(ref.name)
-        if enum is not None and enum.underlying_type in PRIMITIVE_SIZES:
-            return PRIMITIVE_SIZES[enum.underlying_type]
+        size = _enum_size(dump, ref)
+        if size is not None:
+            return size
     observed = dump.observed_size(ref.name)
     if observed:
         return observed
@@ -249,10 +257,8 @@ def alignment(dump: "Dump", ref: TypeRef, pointer_size: int = 8, _seen: frozense
     if ref.name in PRIMITIVE_SIZES and not ref.sub_types:
         return 8 if ref.name == "FString" else PRIMITIVE_SIZES[ref.name]   # FString: pointer + two int32
     if ref.kind is TypeKind.ENUM:
-        enum = dump.enums.get(ref.name)
-        if enum is not None and enum.underlying_type in PRIMITIVE_SIZES:
-            return PRIMITIVE_SIZES[enum.underlying_type]
-        return 1
+        size = _enum_size(dump, ref)
+        return 1 if size is None else size
     if ref.kind in (TypeKind.CLASS, TypeKind.STRUCT) and not ref.sub_types:
         defined = dump.type_of(ref)
         if isinstance(defined, Struct):
@@ -370,7 +376,7 @@ def _resolve_root(dump: "Dump", tokens: list[tuple[str, int | None, str | None]]
     raise ChainError(f"unknown root {name!r}: not a class, struct, or OffsetsInfo global")
 
 
-def _require_cursor(dump: "Dump", cursor: Struct | None, cur_type: TypeRef | None, at: str) -> Struct:
+def _require_cursor(cursor: Struct | None, cur_type: TypeRef | None, at: str) -> Struct:
     if cursor is not None:
         return cursor
     assert cur_type is not None
@@ -408,7 +414,7 @@ def chain(dump: "Dump", path: str, *, pointer_size: int = 8) -> Chain:
     at = root_name
 
     for name, index, cast in rest:
-        struct = _require_cursor(dump, cursor, cur_type, at)
+        struct = _require_cursor(cursor, cur_type, at)
         found = struct.find_member(name)
         if found is None:
             searched = [struct.name] + [a.name for a in struct.ancestors()]
@@ -503,7 +509,7 @@ def find_paths(
     Follows plain pointers, embedded structs, fixed arrays and ``TArray`` elements
     (as ``[0]``); ``TMap``/``TSet``/smart pointers are opaque. Shortest routes first.
     """
-    base, root_name, root_hop, start, cur_type, rest = _resolve_root(dump, [(src, None, None)])
+    _, root_name, _, start, cur_type, rest = _resolve_root(dump, [(src, None, None)])
     if rest:
         raise ChainError(f"find_paths src must be a type or global, got {src!r}")
     if start is None:
