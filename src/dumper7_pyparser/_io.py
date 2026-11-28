@@ -40,7 +40,7 @@ def read_json(path: Path) -> Any:
     if head == _GZIP_MAGIC:
         with gzip.open(path, "rt", encoding="utf-8") as fh:
             return json.load(fh)
-    with open(path, "r", encoding="utf-8") as fh:
+    with open(path, encoding="utf-8") as fh:
         return json.load(fh)
 
 
@@ -55,7 +55,7 @@ def parse_timestamp(value: Any) -> datetime | None:
     return datetime.fromtimestamp(millis / 1000, tz=timezone.utc)
 
 
-def unwrap(raw: Any, path: Path | None = None) -> tuple[list, FileInfo]:
+def unwrap(raw: Any, path: Path | None = None) -> tuple[list[Any], FileInfo]:
     """Split a file into its ``data`` list and envelope metadata.
 
     A bare list is accepted as ``data`` with empty metadata so hand-built

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
 from operator import attrgetter
-from typing import TYPE_CHECKING, Any, Callable, Iterator, TypeVar
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from ._namespace import EMPTY, Namespace
 from .types import TypeKind, TypeRef
@@ -156,7 +157,7 @@ class Struct:
     parents: tuple[str, ...]
     own_members: Namespace[Member]
     functions: Namespace[Function] = field(default_factory=lambda: EMPTY)
-    _dump: "Dump | None" = field(default=None, repr=False)
+    _dump: Dump | None = field(default=None, repr=False)
     _members_cache: Namespace[Member] | None = field(default=None, repr=False)
     _functions_cache: Namespace[Function] | None = field(default=None, repr=False)
 
@@ -171,10 +172,10 @@ class Struct:
         return self.parents[0] if self.parents else None
 
     @property
-    def parent(self) -> "Struct | None":
+    def parent(self) -> Struct | None:
         return self._lookup(self.parent_name) if self.parents else None
 
-    def ancestors(self) -> Iterator["Struct"]:
+    def ancestors(self) -> Iterator[Struct]:
         """Parents in order, most-derived first. Names missing from the dump are skipped."""
         for name in self.parents:
             found = self._lookup(name)
@@ -184,7 +185,7 @@ class Struct:
     def is_subclass_of(self, name: str) -> bool:
         return name in self.parents or any(p.endswith("::" + name) for p in self.parents)
 
-    def _lookup(self, name: str | None) -> "Struct | None":
+    def _lookup(self, name: str | None) -> Struct | None:
         if name is None or self._dump is None:
             return None
         return self._dump.find_struct(name)
@@ -199,9 +200,7 @@ class Struct:
         data.update(table(self))
         return Namespace(data, label=f"{what} of {self.name}")
 
-    def _declared(
-        self, name: str, table: Callable[[Struct], Namespace[_V]]
-    ) -> tuple[_V, Struct] | None:
+    def _declared(self, name: str, table: Callable[[Struct], Namespace[_V]]) -> tuple[_V, Struct] | None:
         """First struct (self, then ancestors) whose own ``table`` has ``name``."""
         own = table(self)
         if name in own:
@@ -224,7 +223,7 @@ class Struct:
         self._members_cache = merged
         return merged
 
-    def find_member(self, name: str) -> tuple[Member, "Struct"] | None:
+    def find_member(self, name: str) -> tuple[Member, Struct] | None:
         """Return ``(member, declaring struct)`` walking the inheritance chain."""
         return self._declared(name, _OWN_MEMBERS)
 
@@ -240,7 +239,7 @@ class Struct:
         self._functions_cache = merged
         return merged
 
-    def find_function(self, name: str) -> tuple[Function, "Struct"] | None:
+    def find_function(self, name: str) -> tuple[Function, Struct] | None:
         """Return ``(function, declaring struct)`` walking the inheritance chain."""
         return self._declared(name, _FUNCTIONS)
 

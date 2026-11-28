@@ -21,7 +21,7 @@ class TypeKind(str, Enum):
     FUNCTION = "F"  # only used for function definitions themselves
 
     @classmethod
-    def from_letter(cls, letter: Any) -> "TypeKind":
+    def from_letter(cls, letter: Any) -> TypeKind:
         try:
             return cls(letter)
         except ValueError:
@@ -40,7 +40,7 @@ class TypeRef:
     name: str
     kind: TypeKind = TypeKind.DEFAULT
     extended: str = ""
-    sub_types: tuple["TypeRef", ...] = field(default_factory=tuple)
+    sub_types: tuple[TypeRef, ...] = field(default_factory=tuple)
     is_reference: bool = False
 
     def __post_init__(self) -> None:
@@ -59,7 +59,7 @@ class TypeRef:
         return bool(self.sub_types)
 
     @classmethod
-    def from_raw(cls, raw: Any, *, is_reference: bool = False) -> "TypeRef":
+    def from_raw(cls, raw: Any, *, is_reference: bool = False) -> TypeRef:
         if not isinstance(raw, list) or not raw or not isinstance(raw[0], str):
             raise DumpFormatError(f"malformed type array: {raw!r}")
         name = raw[0]
@@ -72,7 +72,7 @@ class TypeRef:
             subs = tuple(cls.from_raw(s) for s in raw[3])
         return cls(name, kind, extended, subs, is_reference)
 
-    def to_raw(self) -> list:
+    def to_raw(self) -> list[Any]:
         return [self.name, self.kind.value, self.extended, [s.to_raw() for s in self.sub_types]]
 
     def __str__(self) -> str:

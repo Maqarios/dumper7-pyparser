@@ -19,10 +19,10 @@ from .models import EnumDef, FileInfo, Function, Member, Param, Struct
 from .types import DumpFormatError, TypeKind, TypeRef
 
 __all__ = [
+    "FILE_NAMES",
     "Dump",
     "DumpFormatError",
     "EnumDef",
-    "FILE_NAMES",
     "FileInfo",
     "Function",
     "Member",
@@ -34,4 +34,4 @@ __all__ = [
     "load_dump",
 ]
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"

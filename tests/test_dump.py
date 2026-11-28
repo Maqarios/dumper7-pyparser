@@ -1,6 +1,8 @@
+from typing import ClassVar
+
 import pytest
 
-from dumper7_pyparser import Dump, Function, Member, TypeKind, TypeRef, load_dump
+from dumper7_pyparser import Dump, Function, Member, TypeKind, TypeRef
 from dumper7_pyparser._namespace import Namespace
 from dumper7_pyparser.models import Struct
 from dumper7_pyparser.__main__ import main
@@ -141,7 +143,7 @@ def _dump_of(*structs: Struct, functions: dict[str, list[Function]] | None = Non
 
 def test_no_parents_members_and_functions_are_the_own_namespaces():
     s = _st("UAlone", [_m("a", "UAlone")])
-    d = _dump_of(s, functions={"UAlone": [_f("F", "UAlone")]})
+    _dump_of(s, functions={"UAlone": [_f("F", "UAlone")]})
     assert s.members is s.own_members
     assert s.all_functions is s.functions
     assert "F" in s.functions
@@ -170,7 +172,7 @@ def _three_levels():
 
 
 def test_members_merge_keeps_base_order_and_most_derived_values():
-    _, base, mid, leaf = _three_levels()
+    _, _base, mid, leaf = _three_levels()
     assert list(leaf.members) == ["a", "b", "c", "d"]            # an overridden key keeps the base-most position
     assert leaf.members["a"] is leaf.own_members["a"] and leaf.members["a"].owner == "ULeaf"
     assert leaf.members["b"] is mid.own_members["b"] and leaf.members["b"].owner == "UMid"
@@ -179,7 +181,7 @@ def test_members_merge_keeps_base_order_and_most_derived_values():
 
 
 def test_functions_merge_keeps_base_order_and_most_derived_values():
-    _, base, mid, leaf = _three_levels()
+    _, _base, mid, leaf = _three_levels()
     assert list(leaf.all_functions) == ["fa", "fb", "fc", "fd"]
     assert leaf.all_functions["fa"] is leaf.functions["fa"] and leaf.all_functions["fa"].owner == "ULeaf"
     assert leaf.all_functions["fb"] is mid.functions["fb"] and leaf.all_functions["fb"].owner == "UMid"
@@ -228,7 +230,7 @@ def test_find_member_falls_through_to_the_base_when_the_own_tail_is_ambiguous():
 class _CountingNamespace(Namespace):
     """A Namespace whose ``values()`` calls are counted in a class-level list (instances are read-only)."""
 
-    calls: list[int] = []
+    calls: ClassVar[list[int]] = []
 
     def values(self):
         type(self).calls.append(1)
@@ -262,11 +264,7 @@ def test_observed_tables_for_fixed_array_pointer_bitfield_and_disagreeing_member
     assert d.observed_size("FOdd") is None and d.observed_alignment("FOdd") == 8   # sizes disagree; offsets 40, 48 -> 8
 
 
-# one shared pass serves both tables
-PASSES_FOR_BOTH_TABLES = 1
-
-
-def test_observed_tables_are_built_in_bounded_passes_and_cached():
+def test_observed_tables_are_built_in_one_shared_pass_and_cached():
     classes = _CountingNamespace({"UA": _st("UA", [_m("a", "UA", 4, 4, TypeRef("FFoo"))])}, label="classes")
     structs = _CountingNamespace({"FB": _st("FB", [_m("b", "FB", 8, 4, TypeRef("FFoo"))], kind=TypeKind.STRUCT)}, label="structs")
     d = Dump(classes=classes, structs=structs)
@@ -277,7 +275,9 @@ def test_observed_tables_are_built_in_bounded_passes_and_cached():
         assert d.observed_alignment("FFoo") == 4
     # each pass walks classes and structs, so two namespaces' values() calls count as one pass
     passes = len(_CountingNamespace.calls) // 2
-    assert passes == PASSES_FOR_BOTH_TABLES
+    assert passes == 1                               # one shared pass serves both tables
     before = len(_CountingNamespace.calls)
-    d.observed_size("FFoo"), d.observed_alignment("FFoo"), d.observed_size("FNone")
+    d.observed_size("FFoo")
+    d.observed_alignment("FFoo")
+    d.observed_size("FNone")
     assert len(_CountingNamespace.calls) == before

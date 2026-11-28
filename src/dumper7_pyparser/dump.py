@@ -24,8 +24,8 @@ class Dump:
     ``dump.offsets.OFFSET_GWORLD``          -> ``int``
     """
 
-    __slots__ = ("classes", "structs", "enums", "functions", "offsets", "info", "source",
-                 "_observed_sizes", "_observed_alignments", "_pairs")
+    __slots__ = ("_observed_alignments", "_observed_sizes", "_pairs", "classes", "enums", "functions", "info", "offsets",
+                 "source", "structs")
 
     def __init__(
         self,
@@ -72,7 +72,7 @@ class Dump:
         functions: Any = None,
         offsets: Any = None,
         source: Path | None = None,
-    ) -> "Dump":
+    ) -> Dump:
         """Build from already-decoded JSON (envelope or bare ``data`` list per kind)."""
         raw = {"classes": classes, "structs": structs, "enums": enums, "functions": functions, "offsets": offsets}
         parsed: dict[str, Any] = {}
@@ -86,7 +86,7 @@ class Dump:
         return cls(**parsed, info=Namespace(info, label="info"), source=source)
 
     @classmethod
-    def from_files(cls, *, strict: bool = False, source: Path | None = None, **paths: str | Path | None) -> "Dump":
+    def from_files(cls, *, strict: bool = False, source: Path | None = None, **paths: str | Path | None) -> Dump:
         """Build from explicit file paths: ``Dump.from_files(classes=..., offsets=...)``."""
         unknown = set(paths) - set(_KINDS)
         if unknown:
@@ -118,9 +118,7 @@ class Dump:
     def find(self, name: str) -> Struct | EnumDef | None:
         """Class, struct or enum by name, in that precedence."""
         found = self.find_struct(name)
-        if found is None:
-            found = self.enums.get(name)
-        return found
+        return found if found is not None else self.enums.get(name)
 
     def type_of(self, ref: TypeRef) -> Struct | EnumDef | None:
         """The definition a :class:`TypeRef` points at, or ``None`` for primitives/unknowns.
@@ -234,7 +232,7 @@ class Dump:
         return f"<Dump{src}: {parts}>"
 
 
-def _parse_kind(kind: str, data: list) -> Any:
+def _parse_kind(kind: str, data: list[Any]) -> Any:
     if kind == "classes":
         return _parse.parse_structs(data, TypeKind.CLASS, label="classes")
     if kind == "structs":
@@ -264,4 +262,4 @@ def load_dump(directory: str | Path, *, strict: bool = False) -> Dump:
         if path is None and strict:
             raise FileNotFoundError(directory / _io.FILE_NAMES[kind])
         paths[kind] = path
-    return Dump.from_files(source=directory, **paths)
+    return Dump.from_files(source=directory, strict=False, **paths)      # a missing file was refused above when strict

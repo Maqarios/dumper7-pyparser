@@ -160,7 +160,7 @@ def test_offsets(dump: Dump):
     assert dump.offsets.OFFSET_GWORLD == 1011
     assert dump.offsets.Dumper == 7
     assert dump.offsets["INDEX_PROCESSEVENT"] == 67
-    assert list(dump.offsets)[0] == "Dumper"
+    assert next(iter(dump.offsets)) == "Dumper"
 
 
 def test_offsets_object_shape_and_errors():

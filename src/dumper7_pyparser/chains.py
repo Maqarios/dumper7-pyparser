@@ -33,7 +33,7 @@ from __future__ import annotations
 import re
 from collections import deque
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .models import Member, Struct
 from .types import TypeKind, TypeRef
@@ -41,7 +41,7 @@ from .types import TypeKind, TypeRef
 if TYPE_CHECKING:
     from .dump import Dump
 
-__all__ = ["Chain", "ChainError", "Hop", "PairLayout", "SIMD_ALIGNED", "SPARSE_CONTAINERS", "alignment", "chain",
+__all__ = ["SIMD_ALIGNED", "SPARSE_CONTAINERS", "Chain", "ChainError", "Hop", "PairLayout", "alignment", "chain",
            "element_size", "find_paths", "pair_layout", "pair_struct", "parse_path", "set_element_layout"]
 
 
@@ -173,7 +173,7 @@ def parse_path(path: str) -> list[tuple[str, int | None, str | None]]:
     return tokens
 
 
-def _enum_size(dump: "Dump", ref: TypeRef) -> int | None:
+def _enum_size(dump: Dump, ref: TypeRef) -> int | None:
     """Size of the enum's underlying primitive; ``None`` when the dump lacks the enum or the type."""
     enum = dump.enums.get(ref.name)
     if enum is not None and enum.underlying_type in PRIMITIVE_SIZES:
@@ -181,7 +181,7 @@ def _enum_size(dump: "Dump", ref: TypeRef) -> int | None:
     return None
 
 
-def element_size(dump: "Dump", ref: TypeRef, pointer_size: int = 8) -> int:
+def element_size(dump: Dump, ref: TypeRef, pointer_size: int = 8) -> int:
     """Byte size of one ``ref`` value, for array strides.
 
     Pointers, structs the dump defines, primitives and enums (their underlying type)
@@ -237,7 +237,7 @@ def _pow2_dividing(n: int) -> int:
     return n & -n if n > 0 else 1
 
 
-def alignment(dump: "Dump", ref: TypeRef, pointer_size: int = 8, _seen: frozenset[str] = frozenset()) -> int:
+def alignment(dump: Dump, ref: TypeRef, pointer_size: int = 8, _seen: frozenset[str] = frozenset()) -> int:
     """Alignment of one ``ref`` value, as the engine's compiler lays it out.
 
     Pointers, primitives and enums are exact. A struct the dump defines takes the largest
@@ -298,7 +298,7 @@ class PairLayout:
     align: int
 
 
-def pair_layout(dump: "Dump", key: TypeRef, value: TypeRef, pointer_size: int = 8) -> PairLayout:
+def pair_layout(dump: Dump, key: TypeRef, value: TypeRef, pointer_size: int = 8) -> PairLayout:
     """Layout of ``TPair<key, value>``: ``Key`` at 0, ``Value`` at the next offset aligned
     for it, the whole padded to the stricter alignment (the compiler's rule for a struct of
     two fields)."""
@@ -309,12 +309,12 @@ def pair_layout(dump: "Dump", key: TypeRef, value: TypeRef, pointer_size: int = 
     return PairLayout(key_size, key_align, value_offset, value_size, value_align, _round_up(value_offset + value_size, align), align)
 
 
-def pair_struct(dump: "Dump", key: TypeRef, value: TypeRef, pointer_size: int = 8) -> Struct:
+def pair_struct(dump: Dump, key: TypeRef, value: TypeRef, pointer_size: int = 8) -> Struct:
     """The synthetic ``TPair<key, value>`` struct a TMap slot holds; see :meth:`Dump.pair_struct`."""
     return dump.pair_struct(key, value, pointer_size)
 
 
-def set_element_layout(dump: "Dump", elem: TypeRef, pointer_size: int = 8) -> tuple[int, int, int]:
+def set_element_layout(dump: Dump, elem: TypeRef, pointer_size: int = 8) -> tuple[int, int, int]:
     """``(size, align, stride)`` of a ``TSet``/``TMap`` slot holding ``elem``.
 
     A slot is ``TSetElement<T> { T Value; int32 HashNextId; int32 HashIndex; }``: the
@@ -340,12 +340,14 @@ def _global_key(name: str) -> str | None:
     return None
 
 
-def _struct_for(dump: "Dump", ref: TypeRef) -> Struct | None:
+def _struct_for(dump: Dump, ref: TypeRef) -> Struct | None:
     found = dump.type_of(ref)
     return found if isinstance(found, Struct) else None
 
 
-def _resolve_root(dump: "Dump", tokens: list[tuple[str, int | None, str | None]]) -> tuple[str, str, Hop | None, Struct | None, TypeRef | None, list]:
+def _resolve_root(
+    dump: Dump, tokens: list[tuple[str, int | None, str | None]]
+) -> tuple[str, str, Hop | None, Struct | None, TypeRef | None, list[Any]]:
     """Return ``(base, root_name, root_hop, cursor_struct, cursor_type, remaining_tokens)``."""
     name, index, cast = tokens[0]
     if cast is not None:
@@ -371,7 +373,7 @@ def _resolve_root(dump: "Dump", tokens: list[tuple[str, int | None, str | None]]
     if sep:
         struct = dump.find_struct(owner)
         if struct is not None:
-            return "object", struct.name, None, struct, None, [(member, index, None)] + tokens[1:]
+            return "object", struct.name, None, struct, None, [(member, index, None), *tokens[1:]]
 
     raise ChainError(f"unknown root {name!r}: not a class, struct, or OffsetsInfo global")
 
@@ -389,7 +391,7 @@ def _require_cursor(cursor: Struct | None, cur_type: TypeRef | None, at: str) ->
     raise ChainError(f"cannot descend into {at}: {cur_type} is not a class or struct")
 
 
-def chain(dump: "Dump", path: str, *, pointer_size: int = 8) -> Chain:
+def chain(dump: Dump, path: str, *, pointer_size: int = 8) -> Chain:
     """Describe the hops needed to reach ``path``, e.g. ``"GWorld.Levels[0].Actors"``.
 
     Roots: a class/struct name (object-relative chain), ``Owner::Member``, or an
@@ -477,7 +479,7 @@ def chain(dump: "Dump", path: str, *, pointer_size: int = 8) -> Chain:
 # -- discovery --------------------------------------------------------------------------
 
 
-def _edge(dump: "Dump", member: Member) -> tuple[str, Struct] | None:
+def _edge(dump: Dump, member: Member) -> tuple[str, Struct] | None:
     """The struct a member leads to, with the path label to get there, or ``None``."""
     ref = member.type
     if ref.name == "TArray" and len(ref.sub_types) == 1:
@@ -495,7 +497,7 @@ def _name_matches(name: str, wanted: str) -> bool:
 
 
 def find_paths(
-    dump: "Dump",
+    dump: Dump,
     src: str,
     dst: str,
     *,
@@ -530,7 +532,7 @@ def find_paths(
             if edge is None or edge[1].name in seen:
                 continue
             label, target = edge
-            new_pieces = pieces + [label]
+            new_pieces = [*pieces, label]
             if matches(target):
                 found.append(".".join(new_pieces))
                 if len(found) >= limit:

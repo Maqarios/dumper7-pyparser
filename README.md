@@ -181,4 +181,6 @@ A `type` is `[name, kind, extended, [subTypes...]]` where `kind` is `D`efault, `
 ```bash
 python -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/pytest
+.venv/bin/ruff check src tests
+.venv/bin/mypy
 ```
