@@ -429,3 +429,45 @@ def test_cli_chain_and_paths(fixture_dir, capsys):
     assert main([str(fixture_dir), "--chain", "UWorld.Nope"]) == 1
     assert "no member" in capsys.readouterr().err
     assert main([str(fixture_dir), "--paths", "Nope", "ULevel"]) == 1
+
+
+# -- characterization: the enum branches of element_size and alignment ----------------------------------------------
+
+
+def _enum_dump(enum_underlying: str | None, observed_size: int | None):
+    """A dump with an optional enum ``EFoo`` and an optional plain member of that type of ``observed_size`` bytes."""
+    from dumper7_pyparser.models import EnumDef, Member, Struct
+    from dumper7_pyparser._namespace import Namespace
+
+    ref = TypeRef("EFoo", "E")
+    members = {}
+    if observed_size is not None:
+        members["Value"] = Member("Value", "FHolder", ref, 4, observed_size)
+    holder = Struct("FHolder", TypeKind.STRUCT, 16, (), Namespace(members, label="FHolder"))
+    enums = {}
+    if enum_underlying is not None:
+        enums["EFoo"] = EnumDef("EFoo", enum_underlying, Namespace({"A": 0}, label="EFoo"))
+    return Dump(structs=Namespace({"FHolder": holder}, label="structs"), enums=Namespace(enums, label="enums")), ref
+
+
+def test_undefined_enum_sizes_from_the_observed_member_and_aligns_to_1():
+    d, ref = _enum_dump(None, 4)
+    assert element_size(d, ref) == 4 and alignment(d, ref) == 1
+
+
+def test_enum_with_unknown_underlying_type_sizes_from_the_observed_member_and_aligns_to_1():
+    d, ref = _enum_dump("", 4)
+    assert element_size(d, ref) == 4 and alignment(d, ref) == 1
+
+
+def test_enum_with_unknown_underlying_type_and_no_observed_size():
+    d, ref = _enum_dump("", None)
+    with pytest.raises(ChainError, match="unknown element size"):
+        element_size(d, ref)
+    assert alignment(d, ref) == 1
+
+
+def test_enum_with_primitive_underlying_type_uses_it_for_size_and_alignment():
+    for underlying, expected in (("uint8", 1), ("int32", 4)):
+        d, ref = _enum_dump(underlying, 8)          # the observed size is ignored when the enum is usable
+        assert element_size(d, ref) == expected and alignment(d, ref) == expected

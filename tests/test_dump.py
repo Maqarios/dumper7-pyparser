@@ -1,6 +1,8 @@
 import pytest
 
 from dumper7_pyparser import Dump, Function, Member, TypeKind, TypeRef, load_dump
+from dumper7_pyparser._namespace import Namespace
+from dumper7_pyparser.models import Struct
 from dumper7_pyparser.__main__ import main
 
 
@@ -114,3 +116,166 @@ def test_cli(fixture_dir, capsys):
     assert "0x190" in out and "declared in AActor" in out and "GetGameState" in out
     assert main([str(fixture_dir), "UWorld::Nope"]) == 1
     assert "Nope" in capsys.readouterr().err
+
+
+# -- characterization: the ancestor merge, the finds and the observed tables (hand-built dumps) --------------------
+
+
+def _m(name: str, owner: str, offset: int = 0, size: int = 4, type_: TypeRef | None = None, **kw) -> Member:
+    return Member(name, owner, type_ or TypeRef("int32"), offset, size, **kw)
+
+
+def _f(name: str, owner: str) -> Function:
+    return Function(name, owner, TypeRef("void"), (), 0, "")
+
+
+def _st(name: str, members=(), parents=(), kind=TypeKind.CLASS) -> Struct:
+    ns = Namespace({m.name if isinstance(m, Member) else m[0]: (m if isinstance(m, Member) else m[1]) for m in members}, label=name)
+    return Struct(name, kind, 0x100, tuple(parents), ns)
+
+
+def _dump_of(*structs: Struct, functions: dict[str, list[Function]] | None = None) -> Dump:
+    fns = Namespace({k: Namespace({f.name: f for f in v}, label=k) for k, v in (functions or {}).items()}, label="functions")
+    return Dump(classes=Namespace({s.name: s for s in structs}, label="classes"), functions=fns)
+
+
+def test_no_parents_members_and_functions_are_the_own_namespaces():
+    s = _st("UAlone", [_m("a", "UAlone")])
+    d = _dump_of(s, functions={"UAlone": [_f("F", "UAlone")]})
+    assert s.members is s.own_members
+    assert s.all_functions is s.functions
+    assert "F" in s.functions
+
+
+def test_all_parents_missing_gives_a_new_labelled_namespace_equal_to_the_own_one():
+    s = _st("UOrphan", [_m("a", "UOrphan")], parents=["UGone", "UAlsoGone"])
+    _dump_of(s, functions={"UOrphan": [_f("F", "UOrphan")]})
+    assert s.members is not s.own_members and s.members == s.own_members
+    assert s.all_functions is not s.functions and s.all_functions == s.functions
+    with pytest.raises(KeyError, match="not found in members of UOrphan"):
+        s.members["Nope"]
+    with pytest.raises(KeyError, match="not found in functions of UOrphan"):
+        s.all_functions["Nope"]
+    assert repr(s.members) == "<Namespace members of UOrphan: 1 entries>"
+    assert repr(s.all_functions) == "<Namespace functions of UOrphan: 1 entries>"
+
+
+def _three_levels():
+    base = _st("UBase", [_m("a", "UBase", 0), _m("b", "UBase", 4)])
+    mid = _st("UMid", [_m("c", "UMid", 8), _m("b", "UMid", 12)], parents=["UBase"])
+    leaf = _st("ULeaf", [_m("d", "ULeaf", 16), _m("a", "ULeaf", 20)], parents=["UMid", "UBase"])
+    fns = {"UBase": [_f("fa", "UBase"), _f("fb", "UBase")], "UMid": [_f("fc", "UMid"), _f("fb", "UMid")],
+           "ULeaf": [_f("fd", "ULeaf"), _f("fa", "ULeaf")]}
+    return _dump_of(base, mid, leaf, functions=fns), base, mid, leaf
+
+
+def test_members_merge_keeps_base_order_and_most_derived_values():
+    _, base, mid, leaf = _three_levels()
+    assert list(leaf.members) == ["a", "b", "c", "d"]            # an overridden key keeps the base-most position
+    assert leaf.members["a"] is leaf.own_members["a"] and leaf.members["a"].owner == "ULeaf"
+    assert leaf.members["b"] is mid.own_members["b"] and leaf.members["b"].owner == "UMid"
+    assert leaf.members["c"] is mid.own_members["c"]
+    assert list(mid.members) == ["a", "b", "c"] and mid.members["b"].owner == "UMid"
+
+
+def test_functions_merge_keeps_base_order_and_most_derived_values():
+    _, base, mid, leaf = _three_levels()
+    assert list(leaf.all_functions) == ["fa", "fb", "fc", "fd"]
+    assert leaf.all_functions["fa"] is leaf.functions["fa"] and leaf.all_functions["fa"].owner == "ULeaf"
+    assert leaf.all_functions["fb"] is mid.functions["fb"] and leaf.all_functions["fb"].owner == "UMid"
+    assert leaf.all_functions["fc"] is mid.functions["fc"]
+
+
+def test_merged_members_and_functions_are_cached_by_identity():
+    _, _, mid, leaf = _three_levels()
+    assert leaf.members is leaf.members and mid.members is mid.members
+    assert leaf.all_functions is leaf.all_functions and mid.all_functions is mid.all_functions
+
+
+def test_find_member_and_find_function_search_own_first_then_ancestors_most_derived_first():
+    _, base, mid, leaf = _three_levels()
+    assert leaf.find_member("a")[0] is leaf.own_members["a"] and leaf.find_member("a")[1] is leaf
+    found = leaf.find_member("b")
+    assert found[0] is mid.own_members["b"] and found[1] is mid
+    found = leaf.find_member("c")
+    assert found[0] is mid.own_members["c"] and found[1] is mid
+    assert mid.find_member("a")[1] is base
+    assert leaf.find_member("zzz") is None
+    found = leaf.find_function("fb")
+    assert found[0] is mid.functions["fb"] and found[1] is mid
+    assert leaf.find_function("fa")[1] is leaf
+    assert mid.find_function("fa")[1] is base
+    assert leaf.find_function("zzz") is None
+
+
+def test_find_member_tail_fallback_is_per_struct_unlike_the_merged_members():
+    base = _st("UBase", [_m("X", "UBase", 0)])
+    leaf = _st("ULeaf", [_m("Pkg::X", "ULeaf", 8)], parents=["UBase"])
+    _dump_of(base, leaf)
+    found = leaf.find_member("X")
+    assert found[0] is leaf.own_members["Pkg::X"] and found[1] is leaf     # own struct first, via its ::X tail
+    assert leaf.members["X"] is base.own_members["X"]                      # the merged data holds the base's verbatim X
+
+
+def test_find_member_falls_through_to_the_base_when_the_own_tail_is_ambiguous():
+    base = _st("UBase", [_m("X", "UBase", 0)])
+    leaf = _st("ULeaf", [_m("A::X", "ULeaf", 8), _m("B::X", "ULeaf", 12)], parents=["UBase"])
+    _dump_of(base, leaf)
+    found = leaf.find_member("X")
+    assert found[0] is base.own_members["X"] and found[1] is base
+
+
+class _CountingNamespace(Namespace):
+    """A Namespace whose ``values()`` calls are counted in a class-level list (instances are read-only)."""
+
+    calls: list[int] = []
+
+    def values(self):
+        type(self).calls.append(1)
+        return super().values()
+
+
+def test_observed_tables_are_not_built_at_load():
+    d = _dump_of(_st("UA", [_m("a", "UA")]))
+    assert d._observed_sizes is None and d._observed_alignments is None
+    d.observed_size("int32")
+    assert d._observed_sizes is not None and d._observed_alignments is None
+    d.observed_alignment("int32")
+    assert d._observed_alignments is not None
+
+
+def test_observed_tables_for_fixed_array_pointer_bitfield_and_disagreeing_members():
+    arr, ptr, bit, odd = TypeRef("FArr"), TypeRef("FPtr", "S", "*"), TypeRef("FBit"), TypeRef("FOdd")
+    s = _st("UA", [
+        _m("arr", "UA", 4, 16, arr, array_dim=2),
+        _m("ptr", "UA", 24, 8, ptr),
+        _m("bit", "UA", 32, 1, bit, bit_offset=3),
+        _m("o1", "UA", 40, 4, odd),
+        _m("o2", "UA", 48, 8, odd),
+    ])
+    d = _dump_of(s)
+    assert d.observed_size("FArr") is None and d.observed_alignment("FArr") == 4   # fixed array: no size, but aligned
+    assert d.observed_size("FPtr") is None and d.observed_alignment("FPtr") is None
+    assert d.observed_size("FBit") is None and d.observed_alignment("FBit") is None
+    assert d.observed_size("FOdd") is None and d.observed_alignment("FOdd") == 8   # sizes disagree; offsets 40, 48 -> 8
+
+
+# one pass per table today; a single shared pass would make this 1
+MAX_PASSES_FOR_BOTH_TABLES = 2
+
+
+def test_observed_tables_are_built_in_bounded_passes_and_cached():
+    classes = _CountingNamespace({"UA": _st("UA", [_m("a", "UA", 4, 4, TypeRef("FFoo"))])}, label="classes")
+    structs = _CountingNamespace({"FB": _st("FB", [_m("b", "FB", 8, 4, TypeRef("FFoo"))], kind=TypeKind.STRUCT)}, label="structs")
+    d = Dump(classes=classes, structs=structs)
+    _CountingNamespace.calls.clear()
+    for _ in range(5):
+        assert d.observed_size("FFoo") == 4
+    for _ in range(5):
+        assert d.observed_alignment("FFoo") == 4
+    # each pass walks classes and structs, so two namespaces' values() calls count as one pass
+    passes = len(_CountingNamespace.calls) // 2
+    assert passes <= MAX_PASSES_FOR_BOTH_TABLES
+    before = len(_CountingNamespace.calls)
+    d.observed_size("FFoo"), d.observed_alignment("FFoo"), d.observed_size("FNone")
+    assert len(_CountingNamespace.calls) == before
