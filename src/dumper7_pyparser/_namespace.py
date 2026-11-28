@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
-from typing import Generic, TypeVar, overload
+from typing import Any, Generic, TypeVar, overload
 
 T = TypeVar("T")
 _D = TypeVar("_D")
@@ -29,6 +29,10 @@ class Namespace(Mapping[str, T], Generic[T]):
 
     __slots__ = ("_data", "_label", "_tails")
 
+    _data: dict[str, T]
+    _label: str
+    _tails: dict[str, list[str]] | None
+
     def __init__(self, data: Mapping[str, T] | None = None, *, label: str = "namespace") -> None:
         object.__setattr__(self, "_data", dict(data) if data else {})
         object.__setattr__(self, "_label", label)
@@ -50,7 +54,7 @@ class Namespace(Mapping[str, T], Generic[T]):
         object.__setattr__(self, "_tails", tails)
         return tails
 
-    def _find(self, key: str):
+    def _find(self, key: str) -> T | Any:
         """The value for ``key`` (verbatim, else the unique key ending in ``::key``) or ``_MISSING``;
         ``KeyError`` when several keys end in it."""
         data = self._data
@@ -94,7 +98,7 @@ class Namespace(Mapping[str, T], Generic[T]):
     @overload
     def get(self, key: str, default: _D) -> T | _D: ...
 
-    def get(self, key: str, default=None):  # type: ignore[override]
+    def get(self, key: str, default: Any = None) -> Any:
         try:
             found = self._find(key)
         except KeyError:        # ambiguous: no single answer
@@ -135,4 +139,4 @@ class Namespace(Mapping[str, T], Generic[T]):
         raise TypeError("Namespace is unhashable")
 
 
-EMPTY: Namespace = Namespace(label="empty")
+EMPTY: Namespace[Any] = Namespace(label="empty")
