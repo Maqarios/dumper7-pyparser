@@ -41,6 +41,8 @@ pawn.members                             # merged chain, most-derived wins
 pawn.parent.name                         # 'AActor'
 [a.name for a in pawn.ancestors()]       # ['AActor', 'UObject']
 pawn.find_member("Outer")                # (Member, declaring Struct)
+dump.subclasses(dump.classes.AActor)     # direct subclasses of AActor, classes first
+dump.family(dump.classes.AActor)         # AActor and everything deriving from it
 
 # functions (own + inherited via attribute access)
 pawn.K2_DestroyActor.offset
@@ -67,6 +69,19 @@ dump.info.classes.updated_at             # datetime (UTC)
 dump.info.offsets.credit                 # {'dumper_used': 'Dumper-7', ...}
 ```
 
+`dump.subclasses(struct)` lists the classes and structs whose first parent resolves to `struct`:
+classes first, then structs, each in dump order. A first parent that does not resolve (missing or
+ambiguous) makes its child a root, listed under no struct. The result is `()` for a leaf, and for a
+struct the dump does not hold (another dump's `Struct`, or a `pair_struct`).
+
+`dump.family(struct)` is `struct` and everything deriving from it: what a pointer declared as
+`struct` may point at. Its order is part of the contract. It starts with `struct`, then repeatedly
+appends the direct subclasses of the last listed struct not yet expanded. So `A>{B, C}, B>{D}, C>{E}`
+(A's direct subclasses are B and C, and so on) gives `(A, B, C, E, D)`. Each struct appears once, so a
+parent cycle ends. It is `(struct,)` for a leaf and for a struct the dump does not hold.
+
+The subclass index behind both is built once per dump, on the first call of either method.
+
 ### Getting a dump
 
 Run Dumper-7 with the Dumpspace generator enabled and point `load_dump` at its `Dumpspace/` folder.
@@ -85,7 +100,8 @@ where `<Engine>` and `<Location>` come from that repo's `Games/GameList.json` (e
 - `TArray`, `TMap`, `TSubclassOf` and other templates have no definition in the dump, so
   `dump.type_of()` returns `None` for them; inspect `TypeRef.sub_types` instead. The one exception
   is `TPair<K, V>` (what a `TMap` slot holds): `type_of` returns the synthetic struct from
-  `dump.pair_struct(K, V)` with `Key` and `Value` members.
+  `dump.pair_struct(K, V)` with `Key` and `Value` members. `TypeRef.is_pair` is true for such a ref
+  (by value, not a pointer); `TypeRef.pair(K, V)` builds one.
 
 ### Pointer chains
 
@@ -133,7 +149,8 @@ Embedded structs are folded into a single offset.
   their members (raised to 16 for the SIMD types `FQuat`/`FVector4`/`FPlane`/`FMatrix`/`FTransform`),
   and undefined types such as `FName`, `FText` or `TWeakObjectPtr` from the largest power of two
   dividing every offset the dump's own members of that type sit at (`dump.observed_alignment`).
-  Smart pointers still raise `ChainError`.
+  Smart pointers still raise `ChainError`. `chains.set_element_layout(dump, elem)` returns
+  `(size, align, stride)` for a slot holding `elem`; for a `TMap` pass `TypeRef.pair(K, V)`.
 - Casts: `Actors[0](APawn).Controller` or `Controller(APlayerController).PlayerCameraManager` re-type
   an object pointer as a subclass defined in the dump (the declared class itself, or one deriving
   from it), so the walk can continue into members the declared type lacks. The hop keeps its offset
@@ -153,6 +170,11 @@ Attribute access falls back to the unique key with that suffix, so `dump.structs
 still works when the file says `CoreUObject::FVector`. If the suffix is ambiguous, or the name
 clashes with a real attribute such as `size` or `keys`, use item access: `dump.structs["Engine::FHitResult"]`,
 `dump.classes.UWorld["size"]`.
+
+`unqualified(name)` (importable from the package root) returns the part of `name` after the last
+`::`, or `name` itself when there is none: `unqualified("Engine::FHitResult")` is `'FHitResult'`.
+It is not the rule the library's own lookups use: `Namespace` lookups, `find_struct` and
+`is_subclass_of` accept any unique `::`-suffix, including a multi-segment one (`B::C` matches `A::B::C`).
 
 ### Command line
 
@@ -181,4 +203,6 @@ A `type` is `[name, kind, extended, [subTypes...]]` where `kind` is `D`efault, `
 ```bash
 python -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/pytest
+.venv/bin/ruff check src tests
+.venv/bin/mypy
 ```

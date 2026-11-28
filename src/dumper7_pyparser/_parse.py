@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterator
+from collections.abc import Iterator
+from typing import Any
 
 from ._namespace import Namespace
 from .models import EnumDef, Function, Member, Param, Struct
@@ -12,7 +13,7 @@ INHERIT_KEY = "__InheritInfo"
 SIZE_KEY = "__MDKClassSize"
 
 
-def _single_key_entries(data: list, what: str) -> Iterator[tuple[str, Any]]:
+def _single_key_entries(data: list[Any], what: str) -> Iterator[tuple[str, Any]]:
     """Yield ``(name, value)`` from DSGen's list of one-key objects.
 
     Multi-key objects are tolerated and flattened; anything else is an error.
@@ -20,8 +21,7 @@ def _single_key_entries(data: list, what: str) -> Iterator[tuple[str, Any]]:
     for entry in data:
         if not isinstance(entry, dict):
             raise DumpFormatError(f"{what}: expected an object entry, got {type(entry).__name__}: {entry!r}")
-        for name, value in entry.items():
-            yield name, value
+        yield from entry.items()
 
 
 def _int(value: Any, what: str) -> int:
@@ -82,7 +82,7 @@ def parse_member(owner: str, name: str, raw: Any) -> Member:
     return Member(name, owner, type_ref, offset, size, array_dim, bit_offset)
 
 
-def parse_structs(data: list, kind: TypeKind, *, label: str) -> Namespace[Struct]:
+def parse_structs(data: list[Any], kind: TypeKind, *, label: str) -> Namespace[Struct]:
     out: dict[str, Struct] = {}
     for name, body in _single_key_entries(data, label):
         out[name] = parse_struct_entry(name, body, kind)
@@ -112,7 +112,7 @@ def parse_enum_entry(name: str, body: Any) -> EnumDef:
     return EnumDef(name, underlying, Namespace(values, label=f"values of {name}"))
 
 
-def parse_enums(data: list, *, label: str = "enums") -> Namespace[EnumDef]:
+def parse_enums(data: list[Any], *, label: str = "enums") -> Namespace[EnumDef]:
     out: dict[str, EnumDef] = {}
     for name, body in _single_key_entries(data, label):
         out[name] = parse_enum_entry(name, body)
@@ -140,7 +140,7 @@ def parse_function_entry(owner: str, name: str, raw: Any) -> Function:
     return Function(name, owner, return_type, tuple(params), offset, flags)
 
 
-def parse_functions(data: list, *, label: str = "functions") -> Namespace[Namespace[Function]]:
+def parse_functions(data: list[Any], *, label: str = "functions") -> Namespace[Namespace[Function]]:
     out: dict[str, Namespace[Function]] = {}
     for owner, body in _single_key_entries(data, label):
         funcs: dict[str, Function] = {}
@@ -161,7 +161,7 @@ def parse_functions(data: list, *, label: str = "functions") -> Namespace[Namesp
 # -- offsets ---------------------------------------------------------------------
 
 
-def parse_offsets(data: list, *, label: str = "offsets") -> Namespace[int]:
+def parse_offsets(data: list[Any], *, label: str = "offsets") -> Namespace[int]:
     out: dict[str, int] = {}
     for entry in data:
         if isinstance(entry, list):

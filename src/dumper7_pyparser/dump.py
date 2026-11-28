@@ -24,8 +24,8 @@ class Dump:
     ``dump.offsets.OFFSET_GWORLD``          -> ``int``
     """
 
-    __slots__ = ("classes", "structs", "enums", "functions", "offsets", "info", "source",
-                 "_observed_sizes", "_observed_alignments", "_pairs")
+    __slots__ = ("_families", "_observed_alignments", "_observed_sizes", "_pairs", "_subclasses", "classes", "enums", "functions",
+                 "info", "offsets", "source", "structs")
 
     def __init__(
         self,
@@ -53,6 +53,8 @@ class Dump:
         self._observed_sizes: dict[str, int | None] | None = None
         self._observed_alignments: dict[str, int] | None = None
         self._pairs: dict[tuple[TypeRef, TypeRef, int], Struct] = {}
+        self._subclasses: dict[Struct, tuple[Struct, ...]] | None = None
+        self._families: dict[Struct, tuple[Struct, ...]] = {}
         for ns in (self.classes, self.structs):
             for struct in ns.values():
                 struct._dump = self
@@ -72,7 +74,7 @@ class Dump:
         functions: Any = None,
         offsets: Any = None,
         source: Path | None = None,
-    ) -> "Dump":
+    ) -> Dump:
         """Build from already-decoded JSON (envelope or bare ``data`` list per kind)."""
         raw = {"classes": classes, "structs": structs, "enums": enums, "functions": functions, "offsets": offsets}
         parsed: dict[str, Any] = {}
@@ -86,7 +88,7 @@ class Dump:
         return cls(**parsed, info=Namespace(info, label="info"), source=source)
 
     @classmethod
-    def from_files(cls, *, strict: bool = False, source: Path | None = None, **paths: str | Path | None) -> "Dump":
+    def from_files(cls, *, strict: bool = False, source: Path | None = None, **paths: str | Path | None) -> Dump:
         """Build from explicit file paths: ``Dump.from_files(classes=..., offsets=...)``."""
         unknown = set(paths) - set(_KINDS)
         if unknown:
@@ -118,9 +120,7 @@ class Dump:
     def find(self, name: str) -> Struct | EnumDef | None:
         """Class, struct or enum by name, in that precedence."""
         found = self.find_struct(name)
-        if found is None:
-            found = self.enums.get(name)
-        return found
+        return found if found is not None else self.enums.get(name)
 
     def type_of(self, ref: TypeRef) -> Struct | EnumDef | None:
         """The definition a :class:`TypeRef` points at, or ``None`` for primitives/unknowns.
@@ -129,7 +129,7 @@ class Dump:
         (what a ``TMap`` slot holds) resolves to the synthetic struct of
         :meth:`pair_struct`, so a chain can continue into ``.Key`` / ``.Value``.
         """
-        if ref.name == "TPair" and len(ref.sub_types) >= 2 and not ref.is_pointer:
+        if ref.name == "TPair" and ref.is_pair:               # the name first: every other ref skips the property call
             return self.pair_struct(ref.sub_types[0], ref.sub_types[1])
         if ref.kind is TypeKind.CLASS:
             return self.classes.get(ref.name) or self.structs.get(ref.name)
@@ -162,26 +162,86 @@ class Dump:
             self._pairs[(key, value, pointer_size)] = cached
         return cached
 
+    def subclasses(self, struct: Struct) -> tuple[Struct, ...]:
+        """The classes and structs of this dump whose first parent resolves to ``struct``.
+
+        Classes first, then structs, each kind in dump order. A parent name that is missing or
+        ambiguous makes its class a root (listed under nothing); a class that resolves to itself
+        as its parent is not listed. ``()`` for a leaf and for a struct this dump does not hold.
+        The index is built on the first call.
+        """
+        return self._subclass_index().get(struct, ())
+
+    def _subclass_index(self) -> dict[Struct, tuple[Struct, ...]]:
+        """Parent -> its direct subclasses, built in one pass on first use."""
+        index = self._subclasses
+        if index is None:
+            lists: dict[Struct, list[Struct]] = {}
+            for ns in (self.classes, self.structs):
+                for c in ns.values():
+                    if c.parents:
+                        parent = self.find_struct(c.parents[0])
+                        if parent is not None and parent is not c:
+                            lists.setdefault(parent, []).append(c)
+            index = {parent: tuple(subs) for parent, subs in lists.items()}
+            self._subclasses = index
+        return index
+
+    def family(self, struct: Struct) -> tuple[Struct, ...]:
+        """``struct`` and everything deriving from it, in a fixed order that is part of the contract.
+
+        Start with ``[struct]``; repeatedly take the last struct not yet expanded and append its
+        :meth:`subclasses` as a block. ``A>{B, C}, B>{D}, C>{E}`` gives ``(A, B, C, E, D)``.
+        Every struct appears once, so a parent cycle ends. ``(struct,)`` for a leaf and for a
+        struct this dump does not hold.
+        """
+        fams = self._families
+        cached = fams.get(struct)
+        if cached is not None:
+            return cached
+        index = self._subclass_index()
+        if struct not in index:
+            return (struct,)
+        out, stack, seen = [struct], [struct], {struct}
+        while stack:
+            for sub in index.get(stack.pop(), ()):
+                if sub not in seen:
+                    seen.add(sub)
+                    out.append(sub)
+                    stack.append(sub)
+        result = tuple(out)
+        fams[struct] = result
+        return result
+
+    def _observe(self) -> tuple[dict[str, int | None], dict[str, int]]:
+        """One pass over every own member: build and return the size and alignment tables together."""
+        sizes: dict[str, int | None] = {}
+        aligns: dict[str, int] = {}
+        for ns in (self.classes, self.structs):
+            for struct in ns.values():
+                for member in struct.own_members.values():
+                    ref = member.type
+                    if ref.is_pointer or member.bit_offset is not None:
+                        continue
+                    aligns[ref.name] = gcd(aligns.get(ref.name, 0), member.offset)
+                    if member.array_dim == 1 and sizes.setdefault(ref.name, member.size) != member.size:
+                        sizes[ref.name] = None
+        self._observed_sizes = sizes
+        self._observed_alignments = aligns
+        return sizes, aligns
+
     def observed_size(self, name: str) -> int | None:
         """Byte size the dump's members give the type ``name``, or ``None``.
 
         For types the dump names but never defines (``FName``, ``FText``,
         ``TSubclassOf``, ``TWeakObjectPtr``, ...): the size shared by every plain
         member of that type (no pointers, bitfields or fixed arrays). ``None`` when no
-        such member exists or they disagree.
+        such member exists or they disagree. Both observed tables are built on the first
+        call of either method.
         """
         sizes = self._observed_sizes
         if sizes is None:
-            sizes = {}
-            for ns in (self.classes, self.structs):
-                for struct in ns.values():
-                    for member in struct.own_members.values():
-                        ref = member.type
-                        if ref.is_pointer or member.bit_offset is not None or member.array_dim != 1:
-                            continue
-                        if sizes.setdefault(ref.name, member.size) != member.size:
-                            sizes[ref.name] = None
-            self._observed_sizes = sizes
+            sizes = self._observe()[0]
         return sizes.get(name)
 
     def observed_alignment(self, name: str) -> int | None:
@@ -192,19 +252,12 @@ class Dump:
         offsets of the plain members of ``name`` (no pointers or bitfields; fixed arrays
         count, their first element is aligned too) is the alignment, provided the type
         occurs often enough that one of them is not over-aligned by chance. Capped at 8,
-        ``None`` when no such member exists or every one sits at offset 0.
+        ``None`` when no such member exists or every one sits at offset 0. Both observed
+        tables are built on the first call of either method.
         """
         aligns = self._observed_alignments
         if aligns is None:
-            aligns = {}
-            for ns in (self.classes, self.structs):
-                for struct in ns.values():
-                    for member in struct.own_members.values():
-                        ref = member.type
-                        if ref.is_pointer or member.bit_offset is not None:
-                            continue
-                        aligns[ref.name] = gcd(aligns.get(ref.name, 0), member.offset)
-            self._observed_alignments = aligns
+            aligns = self._observe()[1]
         g = aligns.get(name, 0)
         if g == 0:
             return None
@@ -232,7 +285,7 @@ class Dump:
         return f"<Dump{src}: {parts}>"
 
 
-def _parse_kind(kind: str, data: list) -> Any:
+def _parse_kind(kind: str, data: list[Any]) -> Any:
     if kind == "classes":
         return _parse.parse_structs(data, TypeKind.CLASS, label="classes")
     if kind == "structs":
@@ -262,4 +315,4 @@ def load_dump(directory: str | Path, *, strict: bool = False) -> Dump:
         if path is None and strict:
             raise FileNotFoundError(directory / _io.FILE_NAMES[kind])
         paths[kind] = path
-    return Dump.from_files(source=directory, **paths)
+    return Dump.from_files(source=directory, strict=False, **paths)      # a missing file was refused above when strict

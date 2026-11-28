@@ -16,13 +16,13 @@ from ._io import FILE_NAMES
 from ._namespace import Namespace
 from .dump import Dump, load_dump
 from .models import EnumDef, FileInfo, Function, Member, Param, Struct
-from .types import DumpFormatError, TypeKind, TypeRef
+from .types import DumpFormatError, TypeKind, TypeRef, unqualified
 
 __all__ = [
+    "FILE_NAMES",
     "Dump",
     "DumpFormatError",
     "EnumDef",
-    "FILE_NAMES",
     "FileInfo",
     "Function",
     "Member",
@@ -32,6 +32,7 @@ __all__ = [
     "TypeKind",
     "TypeRef",
     "load_dump",
+    "unqualified",
 ]
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
