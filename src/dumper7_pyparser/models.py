@@ -5,13 +5,18 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator
+from operator import attrgetter
+from typing import TYPE_CHECKING, Any, Callable, Iterator, TypeVar
 
 from ._namespace import EMPTY, Namespace
 from .types import TypeKind, TypeRef
 
 if TYPE_CHECKING:
     from .dump import Dump
+
+_V = TypeVar("_V")
+_OWN_MEMBERS: Callable[[Struct], Namespace[Member]] = attrgetter("own_members")
+_FUNCTIONS: Callable[[Struct], Namespace[Function]] = attrgetter("functions")
 
 
 @dataclass(slots=True)
@@ -184,6 +189,29 @@ class Struct:
             return None
         return self._dump.find_struct(name)
 
+    def _inherited(self, table: Callable[[Struct], Namespace[_V]], what: str) -> Namespace[_V]:
+        """Merge ``table`` over the ancestors; the most-derived declaration wins."""
+        if not self.parents:
+            return table(self)
+        data: dict[str, _V] = {}
+        for ancestor in reversed(list(self.ancestors())):
+            data.update(table(ancestor))
+        data.update(table(self))
+        return Namespace(data, label=f"{what} of {self.name}")
+
+    def _declared(
+        self, name: str, table: Callable[[Struct], Namespace[_V]]
+    ) -> tuple[_V, Struct] | None:
+        """First struct (self, then ancestors) whose own ``table`` has ``name``."""
+        own = table(self)
+        if name in own:
+            return own[name], self
+        for ancestor in self.ancestors():
+            t = table(ancestor)
+            if name in t:
+                return t[name], ancestor
+        return None
+
     # -- members --------------------------------------------------------------
 
     @property
@@ -192,25 +220,13 @@ class Struct:
         cached = self._members_cache
         if cached is not None:
             return cached
-        if not self.parents:
-            merged = self.own_members
-        else:
-            data: dict[str, Member] = {}
-            for ancestor in reversed(list(self.ancestors())):
-                data.update(ancestor.own_members)
-            data.update(self.own_members)
-            merged = Namespace(data, label=f"members of {self.name}")
+        merged = self._inherited(_OWN_MEMBERS, "members")
         self._members_cache = merged
         return merged
 
     def find_member(self, name: str) -> tuple[Member, "Struct"] | None:
         """Return ``(member, declaring struct)`` walking the inheritance chain."""
-        if name in self.own_members:
-            return self.own_members[name], self
-        for ancestor in self.ancestors():
-            if name in ancestor.own_members:
-                return ancestor.own_members[name], ancestor
-        return None
+        return self._declared(name, _OWN_MEMBERS)
 
     # -- functions ------------------------------------------------------------
 
@@ -220,25 +236,13 @@ class Struct:
         cached = self._functions_cache
         if cached is not None:
             return cached
-        if not self.parents:
-            merged = self.functions
-        else:
-            data: dict[str, Function] = {}
-            for ancestor in reversed(list(self.ancestors())):
-                data.update(ancestor.functions)
-            data.update(self.functions)
-            merged = Namespace(data, label=f"functions of {self.name}")
+        merged = self._inherited(_FUNCTIONS, "functions")
         self._functions_cache = merged
         return merged
 
     def find_function(self, name: str) -> tuple[Function, "Struct"] | None:
         """Return ``(function, declaring struct)`` walking the inheritance chain."""
-        if name in self.functions:
-            return self.functions[name], self
-        for ancestor in self.ancestors():
-            if name in ancestor.functions:
-                return ancestor.functions[name], ancestor
-        return None
+        return self._declared(name, _FUNCTIONS)
 
     # -- attribute-style access (members first, then functions) ---------------
 
