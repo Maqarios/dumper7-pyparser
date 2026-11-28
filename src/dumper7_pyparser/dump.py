@@ -162,26 +162,35 @@ class Dump:
             self._pairs[(key, value, pointer_size)] = cached
         return cached
 
+    def _observe(self) -> tuple[dict[str, int | None], dict[str, int]]:
+        """One pass over every own member: build and return the size and alignment tables together."""
+        sizes: dict[str, int | None] = {}
+        aligns: dict[str, int] = {}
+        for ns in (self.classes, self.structs):
+            for struct in ns.values():
+                for member in struct.own_members.values():
+                    ref = member.type
+                    if ref.is_pointer or member.bit_offset is not None:
+                        continue
+                    aligns[ref.name] = gcd(aligns.get(ref.name, 0), member.offset)
+                    if member.array_dim == 1 and sizes.setdefault(ref.name, member.size) != member.size:
+                        sizes[ref.name] = None
+        self._observed_sizes = sizes
+        self._observed_alignments = aligns
+        return sizes, aligns
+
     def observed_size(self, name: str) -> int | None:
         """Byte size the dump's members give the type ``name``, or ``None``.
 
         For types the dump names but never defines (``FName``, ``FText``,
         ``TSubclassOf``, ``TWeakObjectPtr``, ...): the size shared by every plain
         member of that type (no pointers, bitfields or fixed arrays). ``None`` when no
-        such member exists or they disagree.
+        such member exists or they disagree. Both observed tables are built on the first
+        call of either method.
         """
         sizes = self._observed_sizes
         if sizes is None:
-            sizes = {}
-            for ns in (self.classes, self.structs):
-                for struct in ns.values():
-                    for member in struct.own_members.values():
-                        ref = member.type
-                        if ref.is_pointer or member.bit_offset is not None or member.array_dim != 1:
-                            continue
-                        if sizes.setdefault(ref.name, member.size) != member.size:
-                            sizes[ref.name] = None
-            self._observed_sizes = sizes
+            sizes = self._observe()[0]
         return sizes.get(name)
 
     def observed_alignment(self, name: str) -> int | None:
@@ -192,19 +201,12 @@ class Dump:
         offsets of the plain members of ``name`` (no pointers or bitfields; fixed arrays
         count, their first element is aligned too) is the alignment, provided the type
         occurs often enough that one of them is not over-aligned by chance. Capped at 8,
-        ``None`` when no such member exists or every one sits at offset 0.
+        ``None`` when no such member exists or every one sits at offset 0. Both observed
+        tables are built on the first call of either method.
         """
         aligns = self._observed_alignments
         if aligns is None:
-            aligns = {}
-            for ns in (self.classes, self.structs):
-                for struct in ns.values():
-                    for member in struct.own_members.values():
-                        ref = member.type
-                        if ref.is_pointer or member.bit_offset is not None:
-                            continue
-                        aligns[ref.name] = gcd(aligns.get(ref.name, 0), member.offset)
-            self._observed_alignments = aligns
+            aligns = self._observe()[1]
         g = aligns.get(name, 0)
         if g == 0:
             return None

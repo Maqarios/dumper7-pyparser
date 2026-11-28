@@ -239,9 +239,11 @@ def test_observed_tables_are_not_built_at_load():
     d = _dump_of(_st("UA", [_m("a", "UA")]))
     assert d._observed_sizes is None and d._observed_alignments is None
     d.observed_size("int32")
-    assert d._observed_sizes is not None and d._observed_alignments is None
+    assert d._observed_sizes is not None and d._observed_alignments is not None
+    d = _dump_of(_st("UA", [_m("a", "UA")]))
+    assert d._observed_sizes is None and d._observed_alignments is None
     d.observed_alignment("int32")
-    assert d._observed_alignments is not None
+    assert d._observed_sizes is not None and d._observed_alignments is not None
 
 
 def test_observed_tables_for_fixed_array_pointer_bitfield_and_disagreeing_members():
@@ -260,8 +262,8 @@ def test_observed_tables_for_fixed_array_pointer_bitfield_and_disagreeing_member
     assert d.observed_size("FOdd") is None and d.observed_alignment("FOdd") == 8   # sizes disagree; offsets 40, 48 -> 8
 
 
-# one pass per table today; a single shared pass would make this 1
-MAX_PASSES_FOR_BOTH_TABLES = 2
+# one shared pass serves both tables
+PASSES_FOR_BOTH_TABLES = 1
 
 
 def test_observed_tables_are_built_in_bounded_passes_and_cached():
@@ -275,7 +277,7 @@ def test_observed_tables_are_built_in_bounded_passes_and_cached():
         assert d.observed_alignment("FFoo") == 4
     # each pass walks classes and structs, so two namespaces' values() calls count as one pass
     passes = len(_CountingNamespace.calls) // 2
-    assert passes <= MAX_PASSES_FOR_BOTH_TABLES
+    assert passes == PASSES_FOR_BOTH_TABLES
     before = len(_CountingNamespace.calls)
     d.observed_size("FFoo"), d.observed_alignment("FFoo"), d.observed_size("FNone")
     assert len(_CountingNamespace.calls) == before
