@@ -5,8 +5,8 @@ import pytest
 from dumper7_pyparser import Dump, load_dump
 from dumper7_pyparser.__main__ import main
 from dumper7_pyparser.chains import (
-    Chain, ChainError, alignment, chain, element_size, find_paths, pair_layout, pair_struct, parse_path,
-    set_element_layout,
+    RAW_TYPES, Chain, ChainError, alignment, chain, element_size, find_paths, pair_layout, pair_struct, parse_path,
+    raw_parts, raw_segment, set_element_layout,
 )
 from dumper7_pyparser.types import TypeKind, TypeRef
 
@@ -180,17 +180,26 @@ def test_observed_size_refuses_types_whose_members_disagree():
 # -- sparse containers -------------------------------------------------------------------
 
 
-def _model_dump(**structs):
-    """A dump built from model objects: ``name=[(member, type, offset, size[, dim]), ...]``."""
+def _model_dump(*, _sizes=None, _classes=(), _parents=None, **structs):
+    """A dump built from model objects: ``name=[(member, type, offset, size[, dim]), ...]``.
+
+    ``_sizes`` maps a name to its struct size (default: the end of its last member, 0 with no members);
+    ``_parents`` maps a name to its parent names;
+    names in ``_classes`` are built as classes instead of structs.
+    """
     from dumper7_pyparser.models import Member, Struct
     from dumper7_pyparser._namespace import Namespace
 
-    built = {}
+    sizes = _sizes or {}
+    built, classes = {}, {}
     for name, members in structs.items():
-        size = max((m[2] + m[3] for m in members), default=0)
+        size = sizes.get(name, max((m[2] + m[3] for m in members), default=0))
         ns = Namespace({m[0]: Member(m[0], name, m[1], m[2], m[3], *m[4:]) for m in members}, label=name)
-        built[name] = Struct(name, TypeKind.STRUCT, size, (), ns)
-    return Dump(structs=Namespace(built, label="structs"))
+        if name in _classes:
+            classes[name] = Struct(name, TypeKind.CLASS, size, tuple((_parents or {}).get(name, ())), ns)
+        else:
+            built[name] = Struct(name, TypeKind.STRUCT, size, (), ns)
+    return Dump(structs=Namespace(built, label="structs"), classes=Namespace(classes, label="classes"))
 
 
 def test_alignment(dump: Dump):
@@ -483,3 +492,207 @@ def test_enum_with_primitive_underlying_type_uses_it_for_size_and_alignment():
     for underlying, expected in (("uint8", 1), ("int32", 4)):
         d, ref = _enum_dump(underlying, 8)          # the observed size is ignored when the enum is usable
         assert element_size(d, ref) == expected and alignment(d, ref) == expected
+
+
+# -- raw offset segments --------------------------------------------------------------------
+
+
+def _raw_dump():
+    """``FOpaque`` is 0x12 bytes with no members; it is the value of a map and an array element, and a class too."""
+    i32, name = TypeRef("int32"), TypeRef("FName", "S")
+    opaque = TypeRef("FOpaque", "S")
+    return _model_dump(
+        FOpaque=[], _sizes={"FOpaque": 0x12, "UOpaque": 0x20, "UBase": 0x10, "UDerived": 0x30}, _classes=("UOpaque", "AHolder", "UBase", "UDerived"),
+        UOpaque=[],
+        UBase=[], UDerived=[],
+        _parents={"UDerived": ("UBase",)},
+        AHolder=[
+            ("Count", i32, 0, 4),
+            ("Inline", opaque, 8, 0x12),
+            ("Ptr", TypeRef("UOpaque", "C", "*"), 0x20, 8),
+            ("Map", TypeRef("TMap", "S", "", (name, opaque)), 0x28, 80),
+            ("Items", TypeRef("TArray", "S", "", (opaque,)), 0x78, 16),
+            ("Arr", opaque, 0x90, 0x24, 2),
+            ("Ptrs", TypeRef("TArray", "S", "", (TypeRef("UOpaque", "C", "*"),)), 0xB8, 16),
+            ("Base", TypeRef("UBase", "C", "*"), 0xC8, 8),
+            ("Tag", name, 0x88, 8),                                            # gives FName its observed size
+        ],
+    )
+
+
+def test_raw_segment_is_canonical_and_round_trips():
+    assert raw_segment(4, "float") == "@0x04:float"
+    assert raw_segment(0x10, "uint8") == "@0x10:uint8"
+    assert raw_segment(0x1234, "int64") == "@0x1234:int64"
+    assert "float" in RAW_TYPES and len(RAW_TYPES) == 11
+    for offset in (0, 4, 0x12, 0x1234):
+        for type_ in RAW_TYPES:
+            assert parse_path(f"A.{raw_segment(offset, type_)}") == [("A", None, None), (raw_segment(offset, type_), None, None)]
+    with pytest.raises(ChainError, match="raw type"):
+        raw_segment(4, "Float")
+    with pytest.raises(ChainError, match="offset"):
+        raw_segment(-1, "int32")
+
+
+@pytest.mark.parametrize("token, canonical", [
+    ("@0x4:float", "@0x04:float"), ("@0X04:int32", "@0x04:int32"), ("@4:uint8", "@0x04:uint8"),
+    ("@0x0a:int64", "@0x0A:int64"), ("@16:bool", "@0x10:bool"), ("@0x100:double", "@0x100:double"),
+])
+def test_parse_path_canonicalises_a_raw_segment(token, canonical):
+    assert parse_path(f"A.B.{token}") == [("A", None, None), ("B", None, None), (canonical, None, None)]
+
+
+@pytest.mark.parametrize("token", [
+    "@0x04:int32[0]", "@0x04:int32(UFoo)", "Foo::@0x04:int32", "@0x04", "@0x04:Float", "@0xZZ:int32",
+    "@:int32", "@0x04:", "@-4:int32", "@0x04:int32:int32", "@ 4:int32", "@0x04:string",
+])
+def test_parse_path_refuses_a_malformed_raw_segment(token):
+    with pytest.raises(ChainError, match="bad path element"):
+        parse_path(f"A.{token}")
+
+
+def test_raw_segment_on_a_struct():
+    d = _raw_dump()
+    c = chain(d, "AHolder.Inline.@0x04:float")
+    assert c.path == "AHolder.Inline.@0x04:float" and c.offsets == [8 + 4]
+    last = c.hops[-1]
+    assert (last.label, last.offset, str(last.type), last.deref, last.index) == ("@0x04:float", 4, "float", False, None)
+    assert last.member is not None and (last.member.name, last.member.owner) == ("@0x04:float", "FOpaque")
+    assert (last.member.offset, last.member.size, str(last.member.type)) == (4, 4, "float")
+    assert c.result_type == TypeRef("float") and not c.result_is_pointer
+    assert chain(d, "AHolder.Inline.@4:float").path == "AHolder.Inline.@0x04:float"       # canonical path
+    assert chain(d, "FOpaque.@0x10:uint16").offsets == [0x10]                              # a struct root
+    assert chain(d, "AHolder.Inline.@0x00:int64").offsets == [8]
+
+
+def test_raw_segment_through_a_map_slot_and_an_array_element():
+    d = _raw_dump()
+    c = chain(d, "AHolder.Map[3].Value.@0x04:float")
+    member = d.classes.AHolder.Map
+    stride = c.hops[1].stride
+    value_offset = c.hops[2].offset
+    assert c.offsets == [member.offset, 3 * stride + value_offset + 4]
+    assert c.path == "AHolder.Map[3].Value.@0x04:float" and c.hops[-1].label == "@0x04:float"
+    a = chain(d, "AHolder.Items[2].@0x08:int64")
+    assert a.offsets == [0x78, 2 * a.hops[1].stride + 8] and a.hops[1].stride >= 0x12
+
+
+def test_raw_segment_after_a_pointer_hop():
+    d = _raw_dump()
+    c = chain(d, "AHolder.Ptr.@0x18:int64")
+    assert c.offsets == [0x20, 0x18] and c.hops[-1].label == "@0x18:int64"
+    cast = chain(d, "AHolder.Ptr(UOpaque).@0x00:int32")
+    assert cast.offsets == [0x20, 0] and cast.path == "AHolder.Ptr(UOpaque).@0x00:int32"
+
+
+def test_raw_segment_on_a_class_root_and_on_a_pair_slot():
+    d = _raw_dump()
+    assert chain(d, "UOpaque.@0x1C:float").offsets == [0x1C]                  # reading a class's bytes is allowed
+    slot = chain(d, "AHolder.Map[1].@0x00:int32")                              # the pair itself (parser reads anything in bounds)
+    assert slot.offsets[0] == 0x28 and slot.hops[-1].member.owner.startswith("TPair<")
+
+
+def test_raw_segment_pins():
+    d = _raw_dump()
+    # after a fixed-array element: the element's struct bounds apply
+    a = chain(d, "AHolder.Arr[1].@0x0E:int32")
+    assert a.offsets == [0x90 + 0x12 + 0x0E] and a.hops[-1].member.owner == "FOpaque"
+    with pytest.raises(ChainError, match="FOpaque is 0x12 bytes"):
+        chain(d, "AHolder.Arr[1].@0x0F:int32")
+    # after a pointer element of a TArray
+    p = chain(d, "AHolder.Ptrs[1].@0x1C:int32")
+    assert p.offsets == [0xB8, 8, 0x1C]
+    with pytest.raises(ChainError, match="UOpaque is 0x20 bytes"):
+        chain(d, "AHolder.Ptrs[1].@0x1D:int32")
+    # a cast: bounds use the cast target (UDerived 0x30), not the declared UBase (0x10)
+    with pytest.raises(ChainError, match="UBase is 0x10 bytes"):
+        chain(d, "AHolder.Base.@0x20:int32")
+    assert chain(d, "AHolder.Base(UDerived).@0x2C:int32").offsets == [0xC8, 0x2C]
+    with pytest.raises(ChainError, match="UDerived is 0x30 bytes"):
+        chain(d, "AHolder.Base(UDerived).@0x2D:int32")
+
+
+def test_raw_segment_on_a_global_root_is_pinned(dump: Dump):
+    # GWorld is a UWorld*: the raw hop lands inside the pointed-at UWorld, after the pointer read
+    c = chain(dump, "GWorld.@0x08:uint32")
+    assert c.base == "module" and c.offsets == [GWORLD, 8]
+
+
+def test_raw_segment_offsets_are_capped():
+    for token in ("@" + "9" * 5000 + ":int32", "@0x" + "F" * 9 + ":int32", "@" + "1" * 11 + ":int32", "@4294967296:float"):
+        with pytest.raises(ChainError, match="bad path element"):
+            parse_path(f"A.{token}")
+    assert parse_path("A.@0xFFFFFFFF:int8")[1][0] == "@0xFFFFFFFF:int8"
+    assert parse_path("A.@4294967295:int8")[1][0] == "@0xFFFFFFFF:int8"
+    assert raw_segment(0xFFFFFFFF, "int8") == "@0xFFFFFFFF:int8"
+    with pytest.raises(ChainError, match="offset"):
+        raw_segment(0x100000000, "int8")
+
+
+def test_a_trailing_newline_inside_a_path_is_refused():
+    for path in ("A.@4:float\n.B", "A.B\n.C", "A.B[1]\n"[:-1] + "\n.C"):
+        with pytest.raises(ChainError, match="bad path element"):
+            parse_path(path)
+    assert parse_path("  A.B\n") == [("A", None, None), ("B", None, None)]       # the whole path is still stripped
+
+
+def test_a_malformed_raw_token_says_what_is_expected():
+    with pytest.raises(ChainError, match=r"hex \(0x4\) or decimal.*RAW_TYPES"):
+        parse_path("A.@0x04:Float")
+
+
+def test_raw_segment_render_shows_the_label():
+    text = chain(_raw_dump(), "AHolder.Inline.@0x04:float").render()
+    assert "@0x04:float : float" in text and "+0x4" in text and text.splitlines()[0] == "AHolder.Inline.@0x04:float"
+
+
+def test_raw_segment_fits_exactly_at_the_end_of_the_struct():
+    d = _raw_dump()
+    assert chain(d, "AHolder.Inline.@0x0E:int32").offsets == [8 + 0x0E]        # 0x0E + 4 = 0x12
+    assert chain(d, "AHolder.Inline.@0x11:uint8").offsets == [8 + 0x11]
+
+
+@pytest.mark.parametrize("path, message", [
+    ("AHolder.Inline.@0x0F:int32", r"FOpaque is 0x12 bytes"),                 # 0x0F + 4 > 0x12
+    ("AHolder.Inline.@0x12:uint8", r"FOpaque is 0x12 bytes"),
+    ("AHolder.Inline.@0x0C:int64", r"FOpaque is 0x12 bytes"),
+    ("AHolder.Inline.@0x04:float.Foo", "must be the last"),
+    ("AHolder.Inline.@0x04:float.@0x00:int8", "must be the last"),
+    ("@0x04:int32", "cannot start with a raw segment"),
+    ("@0x04:int32.Foo", "cannot start with a raw segment"),
+    ("AHolder.Count.@0x00:int32", "not a class or struct"),                     # a primitive
+    ("AHolder.@0x00:int32.Inline", "must be the last"),
+    ("AHolder.Items.@0x00:int32", "add an index"),                              # a container
+    ("AHolder.Map.@0x00:int32", "add a slot index"),
+])
+def test_raw_segment_errors(path, message):
+    with pytest.raises(ChainError, match=message):
+        chain(_raw_dump(), path)
+
+
+def test_raw_segment_root_is_refused_before_the_root_is_resolved(dump: Dump):
+    with pytest.raises(ChainError, match="cannot start with a raw segment"):
+        chain(dump, "@0x04:int32")
+    with pytest.raises(ChainError, match="bad path element"):
+        chain(dump, "UWorld.@0x04:Float")
+    with pytest.raises(ChainError, match="must be the last"):
+        chain(dump, "UWorld.@0x04:int32.Foo")
+
+
+def test_raw_segment_on_the_fixture_dump(dump: Dump):
+    base = chain(dump, "UWorld.@0x08:uint32")
+    assert base.offsets == [8] and base.result_type == TypeRef("uint32")
+    size = dump.classes.UWorld.size
+    with pytest.raises(ChainError, match=f"UWorld is 0x{size:X} bytes"):
+        chain(dump, f"UWorld.@0x{size - 3:X}:int32")
+
+
+@pytest.mark.parametrize("token, expected", [
+    ("@0x04:float", (4, "float")), ("@4:float", (4, "float")), ("@0X0aB:uint8", (0xAB, "uint8")),
+    ("@0xFFFFFFFF:int8", (0xFFFFFFFF, "int8")), ("@0x04:Float", None), ("@4:string", None), ("@0x04", None),
+    ("Foo", None), ("Foo[1]", None), ("@" + "9" * 5000 + ":int32", None), ("@0x" + "F" * 9 + ":int32", None),
+    ("@4294967296:float", None), ("@4294967295:float", (0xFFFFFFFF, "float")),
+    ("@0x04:float\n", None), ("@0x04:float(UFoo)", None), ("", None),
+])
+def test_raw_parts(token, expected):
+    assert raw_parts(token) == expected
