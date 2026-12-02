@@ -619,7 +619,7 @@ def test_raw_segment_on_a_global_root_is_pinned(dump: Dump):
 
 
 def test_raw_segment_offsets_are_capped():
-    for token in ("@" + "9" * 5000 + ":int32", "@0x" + "F" * 9 + ":int32", "@" + "1" * 11 + ":int32"):
+    for token in ("@" + "9" * 5000 + ":int32", "@0x" + "F" * 9 + ":int32", "@" + "1" * 11 + ":int32", "@4294967296:float"):
         with pytest.raises(ChainError, match="bad path element"):
             parse_path(f"A.{token}")
     assert parse_path("A.@0xFFFFFFFF:int8")[1][0] == "@0xFFFFFFFF:int8"
