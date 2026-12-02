@@ -23,6 +23,9 @@ Offsets contract for ``Chain.offsets``::
 If ``result_is_pointer`` the final member is itself a pointer: read it once more
 to reach the object it points at.
 
+A last path element ``@0x04:float`` names a raw type at a byte offset in a struct the dump
+gives no members for (see :func:`chain`).
+
 Index steps cover fixed C arrays, ``TArray`` and the sparse containers ``TSet``/``TMap``
 (``Map[3].Value``; see :func:`chain`); their strides need type alignments, which the
 dump does not record and :func:`alignment` reconstructs.
@@ -41,8 +44,9 @@ from .types import TypeKind, TypeRef
 if TYPE_CHECKING:
     from .dump import Dump
 
-__all__ = ["SIMD_ALIGNED", "SPARSE_CONTAINERS", "Chain", "ChainError", "Hop", "PairLayout", "alignment", "chain",
-           "element_size", "find_paths", "pair_layout", "pair_struct", "parse_path", "set_element_layout"]
+__all__ = ["RAW_TYPES", "SIMD_ALIGNED", "SPARSE_CONTAINERS", "Chain", "ChainError", "Hop", "PairLayout", "alignment",
+           "chain", "element_size", "find_paths", "pair_layout", "pair_struct", "parse_path", "raw_parts", "raw_segment",
+           "set_element_layout"]
 
 
 class ChainError(LookupError):
@@ -77,7 +81,12 @@ GLOBAL_TYPES: dict[str, TypeRef] = {
 }
 
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*"
-_TOKEN_RE = re.compile(rf"^({_NAME})(?:\[(\d+)\])?(?:\(({_NAME})\))?$")
+_TOKEN_RE = re.compile(rf"({_NAME})(?:\[(\d+)\])?(?:\(({_NAME})\))?")
+_RAW_RE = re.compile(r"@(0[xX][0-9A-Fa-f]{1,8}|[0-9]{1,10}):([A-Za-z0-9_]+)")
+
+# The readings a raw offset segment (``@0x04:float``) can name: the dump's own primitive names, case-sensitive.
+RAW_TYPES: tuple[str, ...] = ("bool", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64",
+                              "float", "double")
 
 
 # -- data ----------------------------------------------------------------------------
@@ -154,19 +163,57 @@ class Chain:
 # -- parsing ---------------------------------------------------------------------------
 
 
+def raw_segment(offset: int, type: str) -> str:
+    """The canonical raw offset segment, ``@0x{offset:02X}:{type}``: ``raw_segment(4, "float")`` is ``"@0x04:float"``.
+
+    Put it last in a path (``Opaque[0].Value.@0x04:float``) to name ``type`` at ``offset`` bytes into a struct or
+    class the dump gives no members for (see :func:`chain`).
+    """
+    if type not in RAW_TYPES:
+        raise ChainError(f"bad raw type {type!r} (expected one of {', '.join(RAW_TYPES)})")
+    if not 0 <= offset <= 0xFFFFFFFF:
+        raise ChainError(f"bad raw offset {offset}: expected 0 to 0xFFFFFFFF")
+    return f"@0x{offset:02X}:{type}"
+
+
+def raw_parts(token: str) -> tuple[int, str] | None:
+    """``(offset, type)`` of a raw segment such as ``@0x04:float`` (hex or decimal offset), else ``None``.
+
+    ``None`` for anything :func:`parse_path` would not take as a raw segment: a normal name, a type outside
+    :data:`RAW_TYPES`, an offset over 32 bits.
+    """
+    m = _RAW_RE.fullmatch(token)
+    if m is None or m.group(2) not in RAW_TYPES:
+        return None
+    offset = int(m.group(1), 0 if m.group(1)[:2] in ("0x", "0X") else 10)
+    if offset > 0xFFFFFFFF:
+        return None
+    return offset, m.group(2)
+
+
 def parse_path(path: str) -> list[tuple[str, int | None, str | None]]:
     """Split ``"A.B[3](D).C"`` into ``[("A", None, None), ("B", 3, "D"), ("C", None, None)]``:
     one ``(name, index, cast)`` per element.
 
     Names may contain ``::`` (package prefixes, or the ``Owner::Member`` form). ``(D)``
     re-types the pointer the element holds as its subclass ``D`` (see :func:`chain`).
+
+    A raw offset segment, ``@0x04:float``, comes back as ``(canonical, None, None)`` with the
+    canonical text of :func:`raw_segment`; it takes no index and no cast.
     """
     pieces = path.strip().split(".")
     tokens: list[tuple[str, int | None, str | None]] = []
     for piece in pieces:
-        m = _TOKEN_RE.match(piece)
+        raw = raw_parts(piece)
+        if raw is not None:
+            tokens.append((raw_segment(*raw), None, None))
+            continue
+        m = _TOKEN_RE.fullmatch(piece)
+        if not m and piece.startswith("@"):
+            raise ChainError(f"bad path element {piece!r} in {path!r}: a raw segment is @<offset>:<type> with the offset hex "
+                             f"(0x4) or decimal, at most 32 bits, and the type one of RAW_TYPES ({', '.join(RAW_TYPES)})")
         if not m:
-            raise ChainError(f"bad path element {piece!r} in {path!r} (expected Name, Name[index] or Name(Cast))")
+            raise ChainError(f"bad path element {piece!r} in {path!r} (expected Name, Name[index], Name(Cast) or @offset:type)")
         tokens.append((m.group(1), int(m.group(2)) if m.group(2) is not None else None, m.group(3)))
     if not tokens:
         raise ChainError("empty path")
@@ -407,16 +454,37 @@ def chain(dump: Dump, path: str, *, pointer_size: int = 8) -> Chain:
     its subclasses so the walk can continue into members the declared type lacks. The
     cast class must be defined in the dump and be the declared class or derive from it;
     the dump cannot know what the object really is at run time, so the caller must.
+
+    A last element ``@0x04:float`` (``@<offset>:<type>``, offset hex or decimal, type one of
+    :data:`RAW_TYPES`) names ``type`` at that byte offset inside the struct or class before it,
+    for types the dump gives no members. It must fit inside the struct's size, cannot be the
+    root, and nothing may follow it; the hop is shaped like a member's, labelled with the
+    canonical text of :func:`raw_segment`; after a cast the bounds are the cast target's.
     """
     tokens = parse_path(path)
+    if tokens[0][0].startswith("@"):
+        raise ChainError(f"bad path {path!r}: a path cannot start with a raw segment")
     base, root_name, root_hop, cursor, cur_type, rest = _resolve_root(dump, tokens)
     root_struct = cursor
     hops: list[Hop] = [root_hop] if root_hop is not None else []
     pieces: list[str] = [root_name]
     at = root_name
 
-    for name, index, cast in rest:
+    for position, (name, index, cast) in enumerate(rest):
+        raw = raw_parts(name)
+        if raw is not None and position != len(rest) - 1:
+            raise ChainError(f"bad path {path!r}: the raw segment {name} must be the last element")
         struct = _require_cursor(cursor, cur_type, at)
+        if raw is not None:
+            offset, raw_type = raw
+            size = PRIMITIVE_SIZES[raw_type]
+            if offset + size > struct.size:
+                raise ChainError(f"{at}.{name} reaches byte 0x{offset + size:X} but {struct.name} is 0x{struct.size:X} bytes")
+            ref = TypeRef(raw_type)
+            member = Member(name, struct.name, ref, offset, size)
+            hops.append(Hop(name, offset, ref, False, member))
+            pieces.append(name)
+            break
         found = struct.find_member(name)
         if found is None:
             searched = [struct.name] + [a.name for a in struct.ancestors()]

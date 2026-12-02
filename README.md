@@ -156,6 +156,15 @@ Embedded structs are folded into a single offset.
   from it), so the walk can continue into members the declared type lacks. The hop keeps its offset
   and gets `cast` set; the dump cannot know what the object really is, so the caller must. Roots and
   non-pointers cannot be cast.
+- Raw offset segment: `Opaque[0].Value.@0x04:float` names a type at a byte offset inside a struct or
+  class the dump gives no members for. `@<offset>:<type>`, the offset hex (`0x4`) or decimal, the type
+  one of `chains.RAW_TYPES` (`bool int8 uint8 int16 uint16 int32 uint32 int64 uint64 float double`,
+  case-sensitive). `parse_path` returns the canonical `@0x04:float` (`@0x{offset:02X}:{type}`), which
+  `chains.raw_segment(offset, type)` builds and `chains.raw_parts(token)` takes apart
+  (`(offset, type)`, or `None` for anything that is not a raw segment). It must be the last element, cannot be the root, takes no
+  index or cast, and must lie inside the struct (`offset + size <= struct.size`, else `ChainError`
+  naming the size; after a cast the cast target's size, otherwise the declared struct's). The hop looks like a member's (a synthetic `Member`), so offsets fold as usual.
+  Reading is allowed on any struct, class or pair slot; whether writing is safe is the caller's call.
 - `find_paths(dump, src, dst, max_depth=3, include_subclasses=True, limit=50)` does a breadth-first
   search over member types and returns runnable chains, using `[0]` for array elements.
 
