@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from operator import attrgetter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from ._namespace import EMPTY, Namespace
 from .types import TypeKind, TypeRef
@@ -61,6 +61,38 @@ class Member:
         suffix = f"[{self.array_dim}]" if self.array_dim > 1 else ""
         bits = f" : bit {self.bit_offset}" if self.bit_offset is not None else ""
         return f"{self.type} {self.name}{suffix} @ 0x{self.offset:X} (size 0x{self.size:X}){bits}"
+
+
+GapKind = Literal["hole", "tail", "header", "missing_parent"]
+
+
+@dataclass(frozen=True, slots=True)
+class Gap:
+    """A byte range ``[start, end)`` of a struct that no reflected member covers (see :meth:`Dump.gaps`).
+
+    ``owner`` is the struct name whose byte range holds the gap (the missing parent's name for
+    ``"missing_parent"``). ``kind``: ``"hole"`` (between members), ``"tail"`` (up to the end of the owner's
+    range), ``"header"`` (the unreflected ``UObject`` header of a member-less root class) or
+    ``"missing_parent"`` (bytes of a parent the dump does not define). ``padding`` is true when alignment alone
+    explains the gap. ``soft`` counts the gap's trailing bytes that some descendant in the dump covers with a member of its own
+    (on any gap, not only the last one).
+    """
+
+    start: int
+    end: int
+    owner: str
+    kind: GapKind
+    padding: bool
+    soft: int = 0
+
+    @property
+    def size(self) -> int:
+        return self.end - self.start
+
+    def __str__(self) -> str:
+        pad = " padding" if self.padding else ""
+        soft = f" soft 0x{self.soft:X}" if self.soft else ""
+        return f"{self.kind} {self.owner} 0x{self.start:X}..0x{self.end:X} (size 0x{self.size:X}){pad}{soft}"
 
 
 @dataclass(frozen=True, slots=True)

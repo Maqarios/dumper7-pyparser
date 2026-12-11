@@ -6,8 +6,8 @@ from dumper7_pyparser import Dump, load_dump
 from dumper7_pyparser.models import Struct
 from dumper7_pyparser.__main__ import main
 from dumper7_pyparser.chains import (
-    RAW_TYPES, Chain, ChainError, alignment, chain, element_size, find_paths, pair_layout, pair_struct, parse_path,
-    raw_parts, raw_segment, set_element_layout,
+    RAW_POINTER, RAW_TYPES, Chain, ChainError, alignment, chain, element_size, find_paths, pair_layout, pair_struct, parse_path,
+    raw_cast, raw_parts, raw_segment, set_element_layout,
 )
 from dumper7_pyparser.types import TypeKind, TypeRef
 
@@ -1126,6 +1126,220 @@ def test_synthetic_check_costs_other_refs_one_set_test():
 def test_dump_without_optionals_serves_none():
     d = _exotic(optionals=False)
     assert d.type_of(TypeRef("TOptional", "D", "", (TypeRef("float"),))) is None
+
+
+# -- raw pointer segments ---------------------------------------------------------------------
+
+
+def _ptr_dump():
+    i32 = TypeRef("int32")
+    return _model_dump(
+        _sizes={"UFoo": 0x40, "UItem": 0x20, "AHolder": 0x800, "FStr": 0x10, "FOpaque": 0x12},
+        _classes=("UFoo", "UItem", "AHolder"),
+        UFoo=[("Member", i32, 0x08, 4), ("Items", TypeRef("UItem", "C", "*"), 0x10, 8)],
+        UItem=[("Count", i32, 0x04, 4)],
+        FStr=[("X", i32, 0, 4)],
+        FOpaque=[],
+        AHolder=[("Count", i32, 0, 4), ("Inline", TypeRef("FOpaque", "S"), 8, 0x12)],
+    )
+
+
+VOID_PTR = TypeRef("void", TypeKind.DEFAULT, "*")
+
+
+def test_raw_pointer_constants_and_builders():
+    assert RAW_POINTER == "ptr" and "ptr" not in RAW_TYPES and len(RAW_TYPES) == 11
+    assert raw_segment(0x7A0, "ptr") == "@0x7A0:ptr"
+    assert raw_segment(0x7A0, "ptr", "UFoo") == "@0x7A0:ptr(UFoo)"
+    assert raw_segment(4, "ptr") == "@0x04:ptr"
+    with pytest.raises(ChainError, match="takes no cast"):
+        raw_segment(4, "float", "UFoo")
+    with pytest.raises(ChainError, match="bad cast"):
+        raw_segment(4, "ptr", "not a name")
+
+
+def test_raw_parts_and_cast_for_pointers():
+    assert raw_parts("@0x7A0:ptr") == (0x7A0, "ptr") and raw_parts("@0x7A0:ptr(UFoo)") == (0x7A0, "ptr")
+    assert raw_parts("@1952:ptr(Engine::UFoo)") == (0x7A0, "ptr")
+    assert raw_parts("@0x04:float(UFoo)") is None and raw_parts("@0x04:ptr()") is None and raw_parts("@0x04:ptr(1)") is None
+    assert raw_cast("@0x7A0:ptr(UFoo)") == "UFoo" and raw_cast("@0x7A0:ptr") is None
+    assert raw_cast("@0x04:float") is None and raw_cast("Foo") is None and raw_cast("@0x04:float(UFoo)") is None
+
+
+@pytest.mark.parametrize("token, name, cast", [
+    ("@0x7A0:ptr", "@0x7A0:ptr", None), ("@0x7A0:ptr(UFoo)", "@0x7A0:ptr", "UFoo"), ("@0x7a0:ptr(UFoo)", "@0x7A0:ptr", "UFoo"),
+    ("@1952:ptr", "@0x7A0:ptr", None), ("@0X4:ptr(Pkg::UFoo)", "@0x04:ptr", "Pkg::UFoo"),
+])
+def test_parse_path_pointer_segments_round_trip(token, name, cast):
+    parsed = parse_path(f"C.{token}.Member")
+    assert parsed == [("C", None, None), (name, None, cast), ("Member", None, None)]
+    again = ".".join(n + (f"({c})" if c else "") for n, _, c in parsed)
+    assert parse_path(again) == parsed
+    assert raw_segment(0, "ptr", cast).endswith(f"({cast})" if cast else ":ptr")
+
+
+@pytest.mark.parametrize("token", ["@0x04:ptr[0]", "@0x04:ptr(UFoo)(UBar)", "@0x04:ptr(UFoo)[1]", "@0x04:Ptr", "@0x04:int32(UFoo)"])
+def test_parse_path_refuses_a_malformed_pointer_segment(token):
+    with pytest.raises(ChainError, match="bad path element"):
+        parse_path(f"A.{token}")
+
+
+def test_raw_pointer_ending_the_path():
+    d = _ptr_dump()
+    c = chain(d, "AHolder.@0x7A0:ptr")
+    assert c.offsets == [0x7A0] and c.handles == () and c.result_is_pointer and c.result_type == VOID_PTR
+    hop = c.hops[0]
+    assert (hop.label, hop.offset, hop.type, hop.deref, hop.cast, hop.via, hop.raw) == ("@0x7A0:ptr", 0x7A0, VOID_PTR, True, None, None, "ptr")
+    assert hop.index is None and hop.stride is None
+    m = hop.member
+    assert m is not None and (m.name, m.owner, m.type, m.offset, m.size) == ("@0x7A0:ptr", "AHolder", VOID_PTR, 0x7A0, 8)
+    assert c.path == "AHolder.@0x7A0:ptr"
+    assert c.render().splitlines() == [
+        "AHolder.@0x7A0:ptr", "  [AHolder instance]", "  +0x7A0   @0x7A0:ptr : void*  -> deref into untyped memory", "  offsets: [0x7A0]"]
+    assert chain(d, "AHolder.@0x7A0:ptr", handles=True).handles == ()
+
+
+def test_raw_pointer_with_a_cast_continues_into_the_class():
+    d = _ptr_dump()
+    c = chain(d, "AHolder.@0x7A0:ptr(UFoo).Member")
+    assert c.offsets == [0x7A0, 0x08] and c.handles == () and not c.result_is_pointer and c.result_type == TypeRef("int32")
+    assert c.path == "AHolder.@0x7A0:ptr(UFoo).Member"
+    hop = c.hops[0]
+    foo_ptr = TypeRef("UFoo", TypeKind.CLASS, "*")
+    assert (hop.label, hop.offset, hop.type, hop.deref, hop.via, hop.raw) == ("@0x7A0:ptr", 0x7A0, foo_ptr, True, None, "ptr")
+    assert hop.cast is d.classes.UFoo and hop.note == "deref as UFoo (raw pointer)"
+    assert hop.member is not None and (hop.member.name, hop.member.owner, hop.member.type, hop.member.size) == ("@0x7A0:ptr", "AHolder", VOID_PTR, 8)
+    assert c.hops[1].raw is None and c.hops[1].member is d.classes.UFoo.Member
+    assert c.render().splitlines()[2] == "  +0x7A0   @0x7A0:ptr : UFoo*  -> deref as UFoo (raw pointer)"
+    end = chain(d, "AHolder.@0x7A0:ptr(UFoo)", handles=True)
+    assert end.offsets == [0x7A0] and end.result_is_pointer and end.result_type == foo_ptr and end.handles == ()
+    assert chain(d, "AHolder.@0x7A0:ptr(UFoo).Items.Count").offsets == [0x7A0, 0x10, 0x04]
+    assert chain(d, "AHolder.@1952:ptr(UFoo).Member").path == "AHolder.@0x7A0:ptr(UFoo).Member"
+
+
+def test_raw_word_inside_a_cast_object_is_bounded_by_its_size():
+    d = _ptr_dump()
+    c = chain(d, "AHolder.@0x7A0:ptr(UFoo).@0x30:int32")
+    assert c.offsets == [0x7A0, 0x30] and c.hops[-1].raw == "int32" and c.hops[-1].member.owner == "UFoo"
+    assert chain(d, "AHolder.@0x7A0:ptr(UFoo).@0x3C:int32").offsets == [0x7A0, 0x3C]
+    with pytest.raises(ChainError, match="UFoo is 0x40 bytes"):
+        chain(d, "AHolder.@0x7A0:ptr(UFoo).@0x3D:int32")
+    with pytest.raises(ChainError, match="UFoo is 0x40 bytes"):
+        chain(d, "AHolder.@0x7A0:ptr(UFoo).@0x39:ptr")
+
+
+def test_raw_pointer_into_untyped_memory():
+    d = _ptr_dump()
+    c = chain(d, "AHolder.@0x7A0:ptr.@0x18:int32")
+    assert c.offsets == [0x7A0, 0x18] and c.handles == () and c.result_type == TypeRef("int32") and not c.result_is_pointer
+    assert [h.raw for h in c.hops] == ["ptr", "int32"] and c.hops[0].cast is None
+    last = c.hops[-1].member
+    assert (last.name, last.owner, last.offset, last.size) == ("@0x18:int32", "<untyped memory>", 0x18, 4)
+    assert chain(d, "AHolder.@0x7A0:ptr.@0xFFFFFFF0:int64").offsets == [0x7A0, 0xFFFFFFF0]      # no struct bound, only the 32-bit cap
+    assert chain(d, "AHolder.@0x7A0:ptr.@0x08:ptr.@0x10:float").offsets == [0x7A0, 0x08, 0x10]
+    assert c.render().splitlines()[2:] == [
+        "  +0x7A0   @0x7A0:ptr : void*  -> deref into untyped memory",
+        "  +0x18    @0x18:int32 : int32", "  offsets: [0x7A0, 0x18]"]
+
+
+def test_raw_pointer_in_native_memory_then_a_cast_member():
+    d = _ptr_dump()
+    c = chain(d, "AHolder.@0x7A0:ptr.@0x18:ptr(UItem).Count")
+    assert c.offsets == [0x7A0, 0x18, 0x04] and c.handles == () and c.result_type == TypeRef("int32")
+    assert c.hops[1].cast is d.classes.UItem and c.hops[1].type == TypeRef("UItem", TypeKind.CLASS, "*")
+    assert c.hops[1].member.owner == "<untyped memory>" and c.path == "AHolder.@0x7A0:ptr.@0x18:ptr(UItem).Count"
+
+
+def test_raw_pointer_after_a_pointer_member_and_an_opaque_member():
+    d = _ptr_dump()
+    assert chain(d, "UFoo.Items.@0x10:ptr(UFoo).Member").offsets == [0x10, 0x10, 0x08]
+    assert chain(d, "AHolder.Inline.@0x0A:ptr").offsets == [8 + 0x0A]          # 0x0A + 8 = 0x12, fits exactly
+    with pytest.raises(ChainError, match="FOpaque is 0x12 bytes"):
+        chain(d, "AHolder.Inline.@0x0B:ptr")
+
+
+def test_raw_pointer_size_follows_pointer_size():
+    d = _ptr_dump()
+    # 0x3C + 8 runs past UFoo (0x40) but 0x3C + 4 fits
+    with pytest.raises(ChainError, match="UFoo is 0x40 bytes"):
+        chain(d, "AHolder.@0x7A0:ptr(UFoo).@0x3C:ptr")
+    c = chain(d, "AHolder.@0x7A0:ptr(UFoo).@0x3C:ptr", pointer_size=4)
+    assert c.offsets == [0x7A0, 0x3C] and c.hops[-1].member.size == 4 and c.hops[0].member.size == 4
+    assert chain(d, "AHolder.@0x7A0:ptr", pointer_size=4).hops[0].member.size == 4
+    with pytest.raises(ChainError, match="AHolder is 0x800 bytes"):
+        chain(d, "AHolder.@0x7FD:ptr", pointer_size=4)
+    assert chain(d, "AHolder.@0x7FC:ptr", pointer_size=4).offsets == [0x7FC]
+
+
+@pytest.mark.parametrize("path, message", [
+    ("AHolder.@0x7A0:ptr.Member", r"untyped memory.*@offset:type.*@0x7A0:ptr\(UClass\)"),
+    ("AHolder.@0x7A0:ptr.Items[0]", r"untyped memory.*@offset:type.*cast the pointer"),
+    ("AHolder.@0x7A0:ptr.@0x08:ptr.Member", "untyped memory"),
+    ("AHolder.@0x7A0:ptr(UNope).Member", "cannot cast .* to 'UNope': not defined in the dump"),
+    ("AHolder.@0x7A0:ptr(FStr).X", "FStr: it is a struct, and only a class"),
+    ("AHolder.@0x7A0:ptr(UFoo).Nope", "UFoo has no member 'Nope'"),
+    ("AHolder.@0x7FA:ptr", "AHolder is 0x800 bytes"),
+    ("AHolder.@0x04:float(UFoo)", "bad path element"),
+    ("AHolder.@0x04:float.Foo", "must be the last"),
+    ("AHolder.@0x04:int32.@0x08:ptr", "must be the last"),
+    ("AHolder.@0x7A0:ptr(UFoo).@0x30:int32.Foo", "must be the last"),
+])
+def test_raw_pointer_errors(path, message):
+    with pytest.raises(ChainError, match=message):
+        chain(_ptr_dump(), path)
+
+
+def test_raw_pointer_on_a_global_root_and_the_fixture_dump(dump: Dump):
+    c = chain(dump, "GWorld.@0x08:ptr(UObject).Name")
+    assert c.base == "module" and c.offsets[:2] == [GWORLD, 8] and c.hops[1].cast is dump.classes.UObject
+    with pytest.raises(ChainError, match="not defined in the dump"):
+        chain(dump, "UWorld.@0x08:ptr(UNoSuchClass)")
+
+
+@pytest.mark.parametrize("path, through", [
+    ("AHolder.@0x7A0:ptr", False),                                 # merely ends on a raw pointer
+    ("AHolder.@0x7A0:ptr(UFoo)", False),
+    ("AHolder.@0x7A0:ptr(UFoo).Member", True),
+    ("AHolder.@0x7A0:ptr(UFoo).@0x30:int32", True),
+    ("AHolder.@0x7A0:ptr.@0x18:int32", True),
+    ("AHolder.@0x7A0:ptr.@0x18:ptr(UItem).Count", True),
+    ("AHolder.@0x7A0:ptr.@0x18:ptr", True),                        # a raw pointer in the middle, another at the end
+    ("AHolder.Count", False),                                      # an ordinary reflected path
+    ("AHolder.Inline.@0x04:int32", False),                         # ends on a scalar raw segment
+    ("UFoo.Items.Count", False),
+])
+def test_chain_through_raw_pointer(path, through):
+    assert chain(_ptr_dump(), path).through_raw_pointer is through
+
+
+def test_through_raw_pointer_is_read_only():
+    c = chain(_ptr_dump(), "AHolder.@0x7A0:ptr(UFoo).Member")
+    with pytest.raises((AttributeError, TypeError)):
+        c.through_raw_pointer = False  # type: ignore[misc]
+
+
+def test_raw_pointer_after_a_handle_hop_reads_the_pointee_object():
+    d = _exotic()
+    # the weak pointer's hop is a handle read (handles=True); the raw segment then lies inside the pointee (AFoo, 0x40 bytes)
+    c = chain(d, "AOwner.Weak.@0x08:ptr(AFoo).Health", handles=True)
+    assert c.offsets == [0x20, 0x08, 0x20] and c.handles == (0,) and c.through_raw_pointer
+    assert [h.raw for h in c.hops] == [None, "ptr", None] and c.hops[1].member.owner == "AFoo"
+    scalar = chain(d, "AOwner.Weak.@0x3C:int32", handles=True)
+    assert scalar.offsets == [0x20, 0x3C] and scalar.handles == (0,) and not scalar.through_raw_pointer
+    with pytest.raises(ChainError, match="AFoo is 0x40 bytes"):
+        chain(d, "AOwner.Weak.@0x39:ptr", handles=True)
+    with pytest.raises(ChainError, match="not a class or struct"):
+        chain(d, "AOwner.Weak.@0x08:ptr")                         # without handles the weak pointer is a plain value
+
+
+def test_raw_pointer_after_a_map_pair_slot_is_bounded_by_the_pair():
+    d = _raw_dump()
+    c = chain(d, "AHolder.Map[1].@0x18:ptr")
+    assert c.offsets == [0x28, 40 + 0x18] and not c.through_raw_pointer and c.hops[-1].member.owner == "TPair<FName, FOpaque>"
+    with pytest.raises(ChainError, match=r"TPair<FName, FOpaque> is 0x20 bytes"):
+        chain(d, "AHolder.Map[1].@0x20:ptr")
+    deeper = chain(d, "AHolder.Map[1].@0x08:ptr(UOpaque).@0x10:int32")
+    assert deeper.offsets == [0x28, 40 + 8, 0x10] and deeper.through_raw_pointer
 
 
 # -- raw segments after an undefined, non-pointer member ------------------------------------------------

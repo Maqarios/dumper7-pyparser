@@ -117,6 +117,30 @@ where `<Engine>` and `<Location>` come from that repo's `Games/GameList.json` (e
   `HANDLE_FAMILIES` (`weak soft soft_class lazy`: the first 8 bytes are a GObjects index and serial) and
   `PLAIN_DEREF_FAMILIES` (`class_ref interface`: the first 8 bytes are an address) are exported from the package.
 
+### Unreflected ranges
+
+Native C++ members are not reflected, so parts of a struct's `[0, size)` are covered by no member.
+`dump.gaps(struct)` returns them as a tuple of `Gap(start, end, owner, kind, padding, soft)`, sorted by `start`
+and cached per struct (nothing is computed at load):
+
+```python
+for gap in dump.gaps(dump.classes.APlayerController):
+    print(gap)   # e.g. hole APlayerController 0x6E8..0x708 (size 0x20)
+```
+
+- Coverage is the union of every inheritance level's own members, so a parent member shadowed by a child's
+  same-named one still counts, and a child member placed below its parent's size covers those bytes.
+  The members' union and the gaps partition `[0, size)` (members can overlap). The first `gaps()` call builds one
+  lazy dump-wide index (for `soft`).
+- A gap lies inside one level's byte range; `owner` is that level's name.
+- `kind`: `hole` (between members), `tail` (up to the end of the owner's range), `header` (the root level of
+  a class that has no members, usually the `UObject` header) and `missing_parent` (bytes that may belong to a
+  parent the dump does not define; `owner` is that parent's name).
+- `padding` is true when alignment alone explains the gap (never for `header` and `missing_parent`).
+- `soft`, on any gap: how many of its trailing bytes some descendant in the dump covers with a member of its own
+  (with `claimed_from = struct.size - claim`, `soft = max(0, end - max(start, claimed_from))`). Those bytes are not
+  free in an instance of that descendant. `str(gap)` appends ` soft 0x8` when it is non-zero.
+
 ### Pointer chains
 
 `dumper7_pyparser.chains` is an opt-in query layer that answers "how do I reach this member in
@@ -185,6 +209,27 @@ because `result_is_pointer` is true. The matching `Hop` has `deref=True` and `vi
   index or cast, and must lie inside the struct (`offset + size <= struct.size`, else `ChainError`
   naming the size; after a cast the cast target's size, otherwise the declared struct's). The hop looks like a member's (a synthetic `Member`), so offsets fold as usual.
   Reading is allowed on any struct, class or pair slot; whether writing is safe is the caller's call.
+- Raw pointer segment: `@<offset>:ptr` (`chains.RAW_POINTER`, not in `RAW_TYPES`) is a pointer the dump does not
+  reflect, and a path may continue through it. `@0x7A0:ptr(UFoo)` casts the pointee to a class the dump defines
+  (a struct is refused). `chains.raw_segment(offset, "ptr", "UFoo")` builds it, `raw_cast(token)` returns its class,
+  `parse_path` yields `("@0x7A0:ptr", None, "UFoo")`. Every raw hop has `Hop.raw` (`"int32"`, ..., `"ptr"`); a pointer hop has
+  `deref=True`, a synthetic `void*` member, and `cast` set when cast. `Chain.handles` stays `()`.
+
+  | path | meaning |
+  | --- | --- |
+  | `C.@0x7A0:ptr` | ends on the pointer; `result_is_pointer` is true |
+  | `C.@0x7A0:ptr(UFoo).Member` | dereference, cast to `UFoo`, continue with its members |
+  | `C.@0x7A0:ptr(UFoo).@0x30:int32` | a raw word inside it, bounded by `UFoo.size` |
+  | `C.@0x7A0:ptr.@0x18:int32` | untyped native memory, a raw word at +0x18 (no size bound) |
+  | `C.@0x7A0:ptr.@0x18:ptr(UItem).Count` | a pointer inside native memory, cast to `UItem`, then a member |
+
+  After an uncast `ptr` only raw segments may follow. `Hop.raw` is set on the raw hop itself only; hops after a raw
+  pointer are ordinary, so scan every hop or use `Chain.through_raw_pointer` (true when a hop other than the last is
+  a raw pointer: the value is read through a pointer the dump does not reflect and nothing verifies; a path that
+  merely ends on one is false). On a raw pointer hop `cast` is not a re-typing of a declared type: there is none, the
+  target is any class of the dump and nothing checked it, so a runtime guard must verify the object really is of that
+  class. For a cast hop `hop.type` and `hop.cast` are authoritative; the synthetic `hop.member.type` stays `void*`,
+  and `hop.member.owner` is the placeholder `"<untyped memory>"` behind an uncast pointer (not a struct name).
 - `TSubclassOf<X>` and `TScriptInterface<X>` members are descended like pointers with no opt-in: the first 8
   bytes are an address, and the next member is looked up in the dump's `UClass` (not `X`) respectively
   `UObject` (not the interface). A cast on such a hop is checked against that class.
