@@ -23,6 +23,10 @@ Offsets contract for ``Chain.offsets``::
 If ``result_is_pointer`` the final member is itself a pointer: read it once more
 to reach the object it points at.
 
+``Chain.handles`` lists the pointer reads whose 8 bytes are a GObjects handle (a weak, soft or lazy pointer) and not
+an address; such a hop exists only when :func:`chain` is called with ``handles=True``, so a caller that walks
+``offsets`` alone never reads handle bytes as an address.
+
 A last path element ``@0x04:float`` names a raw type at a byte offset in a struct the dump
 gives no members for (see :func:`chain`).
 
@@ -39,13 +43,13 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from .models import Member, Struct
-from .types import TypeKind, TypeRef
+from .types import HANDLE_FAMILIES, PLAIN_DEREF_FAMILIES, SYNTHETIC_TYPES, TypeKind, TypeRef
 
 if TYPE_CHECKING:
     from .dump import Dump
 
-__all__ = ["RAW_TYPES", "SIMD_ALIGNED", "SPARSE_CONTAINERS", "Chain", "ChainError", "Hop", "PairLayout", "alignment",
-           "chain", "element_size", "find_paths", "pair_layout", "pair_struct", "parse_path", "raw_parts", "raw_segment",
+__all__ = ["HANDLE_FAMILIES", "PLAIN_DEREF_FAMILIES", "RAW_TYPES", "SIMD_ALIGNED", "SPARSE_CONTAINERS", "Chain", "ChainError", "Hop",
+           "PairLayout", "alignment", "chain", "element_size", "find_paths", "pair_layout", "pair_struct", "parse_path", "raw_parts", "raw_segment",
            "set_element_layout"]
 
 
@@ -63,7 +67,10 @@ PRIMITIVE_SIZES: dict[str, int] = {
     "int32": 4, "uint32": 4, "float": 4,
     "int64": 8, "uint64": 8, "double": 8,
     "FString": 16,  # TArray<wchar_t>: pointer + num + max
+    "FUtf8StrProperty_": 16, "FAnsiStrProperty_": 16,  # TArray<char> headers, like FString
 }
+
+_STRING_HEADERS = frozenset({"FString", "FUtf8StrProperty_", "FAnsiStrProperty_"})   # sized by PRIMITIVE_SIZES, never raw reading types
 
 # Friendly names for the globals Dumper-7 writes to OffsetsInfo.json.
 GLOBAL_ALIASES: dict[str, str] = {
@@ -104,7 +111,8 @@ class Hop:
     index: int | None = None
     stride: int | None = None
     note: str = ""
-    cast: Struct | None = None      # the pointer was re-typed to this subclass (``type`` already says so)
+    cast: Struct | None = None      # the pointer was re-typed to this subclass (a plain pointer's ``type`` already says so)
+    via: str | None = None          # None: ``deref`` reads an address. "weak" / "soft" / "soft_class" / "lazy": it reads a handle
 
     def describe(self) -> str:
         text = f"+0x{self.offset:X}".ljust(8) + f" {self.label} : {self.type}"
@@ -113,7 +121,7 @@ class Hop:
         if self.note:
             text += f"  -> {self.note}"
         elif self.deref:
-            text += "  -> deref"
+            text += f"  -> deref via {self.via} handle" if self.via else "  -> deref"
         return text
 
 
@@ -138,16 +146,36 @@ class Chain:
     @property
     def offsets(self) -> list[int]:
         """Cheat-Engine style offsets: every entry but the last ends in a pointer read."""
+        return self._reads()[0]
+
+    @property
+    def handles(self) -> tuple[int, ...]:
+        """The positions in :attr:`offsets` whose pointer read yields a handle, not an address.
+
+        ``k`` is in ``handles`` when the 8 bytes read at ``addr + offsets[k]`` are the first 8 bytes of a weak, soft,
+        soft-class or lazy pointer: ``(int32 object index, int32 serial)``, to resolve through GObjects instead of
+        reading them as an address. For ``k < len(offsets) - 1`` that read is the one the walk makes; ``k ==
+        len(offsets) - 1`` appears when the chain ends on a handle member, the read the caller makes because
+        :attr:`result_is_pointer` is true. Ascending; ``()`` for every chain made without ``handles=True``.
+        """
+        return self._reads()[1]
+
+    def _reads(self) -> tuple[list[int], tuple[int, ...]]:
         out: list[int] = []
+        handles: list[int] = []
         acc = 0
         last = len(self.hops) - 1
         for i, hop in enumerate(self.hops):
             acc += hop.offset
             if hop.deref and i < last:
+                if hop.via is not None:
+                    handles.append(len(out))
                 out.append(acc)
                 acc = 0
+        if self.hops[-1].deref and self.hops[-1].via is not None:
+            handles.append(len(out))
         out.append(acc)
-        return out
+        return out, tuple(handles)
 
     def render(self) -> str:
         head = "[module base]" if self.base == "module" else f"[{self.root_name} instance]"
@@ -234,10 +262,21 @@ def element_size(dump: Dump, ref: TypeRef, pointer_size: int = 8) -> int:
     Pointers, structs the dump defines, primitives and enums (their underlying type)
     are exact. Any other type (``FName``, ``FText``, ``TSubclassOf<...>``, ...) takes
     the size the dump's own members of that type agree on, see
-    :meth:`Dump.observed_size`.
+    :meth:`Dump.observed_size`. ``TOptional<T>`` takes the size of that exact type
+    (:meth:`Dump.observed_size_of`) and raises ``ChainError`` when no member of the dump has it;
+    ``FDelegateProperty_`` and ``TFieldPath`` take their synthetic struct's size when ``type_of`` serves one.
     """
     if ref.is_pointer:
         return pointer_size
+    if ref.name in SYNTHETIC_TYPES and ref.name != "TPair":
+        if ref.name == "TOptional" and ref.sub_types:       # sized per full type: the name-keyed size mixes every T
+            size = dump.observed_size_of(ref)
+            if size:
+                return size
+            raise ChainError(f"unknown element size for {ref}: no member of the dump has exactly this type")
+        defined = dump.type_of(ref)
+        if isinstance(defined, Struct):
+            return defined.size
     if ref.kind in (TypeKind.CLASS, TypeKind.STRUCT):
         defined = dump.type_of(ref)
         if isinstance(defined, Struct):
@@ -292,17 +331,19 @@ def alignment(dump: Dump, ref: TypeRef, pointer_size: int = 8, _seen: frozenset[
     ``SIMD_ALIGNED`` and the structs that hold them. Any other type (``FName``, ``FText``,
     ``TSubclassOf<...>``, ``TWeakObjectPtr<...>``, ...) takes what the offsets of the
     dump's own members of that type reveal, see :meth:`Dump.observed_alignment`, or the
-    largest power of two dividing its observed size. Raises ``ChainError`` for a type the
+    largest power of two dividing its observed size. ``TOptional<T>`` aligns as ``T``. Raises ``ChainError`` for a type the
     dump never mentions.
     """
     if ref.is_pointer:
         return pointer_size
     if ref.is_pair:
         return pair_layout(dump, ref.sub_types[0], ref.sub_types[1], pointer_size).align
+    if ref.name == "TOptional" and ref.sub_types:           # the value comes first; the set flag is a byte
+        return alignment(dump, ref.sub_types[0], pointer_size, _seen)
     if ref.name in SIMD_ALIGNED and not ref.sub_types:
         return SIMD_ALIGNED[ref.name]
     if ref.name in PRIMITIVE_SIZES and not ref.sub_types:
-        return 8 if ref.name == "FString" else PRIMITIVE_SIZES[ref.name]   # FString: pointer + two int32
+        return 8 if ref.name in _STRING_HEADERS else PRIMITIVE_SIZES[ref.name]   # pointer + two int32
     if ref.kind is TypeKind.ENUM:
         size = _enum_size(dump, ref)
         return 1 if size is None else size
@@ -433,33 +474,114 @@ def _require_cursor(cursor: Struct | None, cur_type: TypeRef | None, at: str) ->
         raise ChainError(f"{at} is {cur_type}; add an index like {at}[0] to reach an element")
     if cur_type.name == "TMap":
         raise ChainError(f"{at} is {cur_type}; add a slot index like {at}[0] to reach its Key/Value pair")
+    if cur_type.family == "multicast_delegate":
+        raise ChainError(f"{at} is {cur_type}; add an index like {at}[0] to reach a delegate")
     if cur_type.kind in (TypeKind.CLASS, TypeKind.STRUCT):
         raise ChainError(f"cannot descend into {at}: {cur_type.name} is not defined in the dump")
     raise ChainError(f"cannot descend into {at}: {cur_type} is not a class or struct")
 
 
-def chain(dump: Dump, path: str, *, pointer_size: int = 8) -> Chain:
+def _hop_via(ref: TypeRef, handles: bool) -> tuple[bool, str | None, bool]:
+    """``(deref, via, typed_here)`` of a hop whose value has type ``ref``.
+
+    A pointer reads an address. ``TSubclassOf`` and ``TScriptInterface`` also read an address (their first 8 bytes). A
+    weak, soft, soft-class or lazy pointer reads a handle, but only with ``handles``; without it the hop is a plain
+    value, as before. ``typed_here`` is true when the object the hop leads to is not ``ref`` minus its ``*``
+    (see :func:`_pointee`).
+    """
+    if ref.is_pointer:
+        return True, None, False
+    family = ref.family
+    if family in PLAIN_DEREF_FAMILIES:
+        return True, None, True
+    if handles and family in HANDLE_FAMILIES:
+        return True, family, True
+    return False, None, False
+
+
+def _pointee(dump: Dump, ref: TypeRef, typed_here: bool) -> Struct | None:
+    """The struct a hop leads to: the dump's ``UClass`` for ``TSubclassOf`` and ``TSoftClassPtr`` (the pointee is a
+    class object, whatever the template argument says), ``UObject`` for ``TScriptInterface`` (an interface is in no
+    parent chain), the template argument's class for a weak, soft or lazy pointer, else the struct of ``ref``."""
+    if not typed_here:
+        return _struct_for(dump, ref)
+    family = ref.family
+    if family in ("class_ref", "soft_class"):
+        return dump.find_struct("UClass")
+    if family == "interface":
+        return dump.find_struct("UObject")
+    return _struct_for(dump, ref.sub_types[0]) if ref.sub_types else None
+
+
+def _opaque_bound(dump: Dump, last: Hop, cur_type: TypeRef) -> int | None:
+    """Bytes a raw segment may span after the member behind ``last``, whose type has no struct to bound it.
+
+    ``None`` when ``last`` is not a value of an undefined type this applies to: a pointer or handle (the pointee has its
+    own bounds), a primitive, enum, name, string or container, a type with a definition. The member's size
+    bounds it: one element's size for a fixed array, indexed or not (``Arr.@0x04:int32`` means element 0, as
+    ``Arr.Field`` does for a defined struct), ``element_size`` for a container element.
+    """
+    if last.deref or cur_type.is_pointer or last.cast is not None:
+        return None
+    family = cur_type.family
+    if family in HANDLE_FAMILIES or family in ("name", "string", "utf8_string", "ansi_string", "array", "set", "map", "multicast_delegate"):
+        return None
+    if cur_type.name in PRIMITIVE_SIZES or cur_type.kind is TypeKind.ENUM:
+        return None
+    member = last.member
+    if member is None:
+        if last.index is None:
+            return None
+        try:
+            return element_size(dump, cur_type)
+        except ChainError:
+            return None
+    return member.element_size                                   # element 0 of an unindexed fixed array, like a defined struct
+
+
+def chain(dump: Dump, path: str, *, pointer_size: int = 8, handles: bool = False) -> Chain:
     """Describe the hops needed to reach ``path``, e.g. ``"GWorld.Levels[0].Actors"``.
 
     Roots: a class/struct name (object-relative chain), ``Owner::Member``, or an
     OffsetsInfo global (``GWorld``, ``OFFSET_GWORLD``, ...; module-relative chain).
-    Index steps are supported for fixed C arrays, ``TArray``, ``TSet`` and ``TMap``. A
+    Index steps are supported for fixed C arrays (of values or of object pointers: ``Slots[2].Health``
+    indexes, then dereferences), ``TArray``, ``TSet`` and ``TMap``, and for a
+    ``FMulticastInlineDelegateProperty_`` member, which indexes like a ``TArray`` of ``FDelegateProperty_``
+    (``Multi[0].FunctionName``). A
     ``TSet``/``TMap`` index is the slot in the engine's sparse array (holes included):
     ``Map[3]`` is a ``TPair<K, V>`` with ``.Key`` and ``.Value`` members, ``Set[3]`` the
     element itself; the stride comes from :func:`set_element_layout`. The dump cannot say
     whether a slot is live, the walker must test the container's allocation bits.
 
+    A ``TSubclassOf<X>`` member is a pointer to a class object: the chain descends through it as a plain
+    dereference into the dump's ``UClass`` (not ``X``). A ``TScriptInterface<X>`` member is descended the same way
+    through its object pointer (its first 8 bytes), into ``UObject`` (not the interface, which is in no parent
+    chain). Neither needs ``handles``.
+
+    A weak, soft, soft-class or lazy pointer member (``TWeakObjectPtr<X>``, ``TSoftObjectPtr<X>``,
+    ``TSoftClassPtr<X>``, ``TLazyObjectPtr<X>``) holds a handle in its first 8 bytes, an ``(int32 index, int32
+    serial)`` pair to resolve through GObjects, not an address. With ``handles=True`` a hop through one is
+    allowed: ``deref`` is true, ``via`` names the family, the next member is looked up in ``X`` (``UClass`` for a soft
+    class pointer), and the hop is listed in :attr:`Chain.handles`. With the default ``handles=False`` such a
+    member is a plain value and descending through it is a ``ChainError``, so a caller that reads ``offsets``
+    as addresses can never read handle bytes as one.
+
     A cast, ``Controller(APlayerController).PlayerCameraManager`` or
     ``Attributes[0](UAttributeSet_Oxygen).Oxygen``, re-types an object pointer as one of
     its subclasses so the walk can continue into members the declared type lacks. The
     cast class must be defined in the dump and be the declared class or derive from it;
-    the dump cannot know what the object really is at run time, so the caller must.
+    the dump cannot know what the object really is at run time, so the caller must. A cast
+    on a ``TSubclassOf`` hop is checked against ``UClass``, on a ``TScriptInterface`` hop against ``UObject``, on a
+    handle hop against the template argument; the hop keeps its member's type and records the target in ``cast``.
 
     A last element ``@0x04:float`` (``@<offset>:<type>``, offset hex or decimal, type one of
     :data:`RAW_TYPES`) names ``type`` at that byte offset inside the struct or class before it,
     for types the dump gives no members. It must fit inside the struct's size, cannot be the
     root, and nothing may follow it; the hop is shaped like a member's, labelled with the
-    canonical text of :func:`raw_segment`; after a cast the bounds are the cast target's.
+    canonical text of :func:`raw_segment`; after a cast the bounds are the cast target's. It is also
+    accepted after a plain member whose type has no definition and no synthetic struct
+    (``FOptionalProperty_``, ``FText``, ...; not a primitive, enum, name, string, container or handle
+    pointer), bounded by that member's size (one element's size for a fixed array, indexed or not).
     """
     tokens = parse_path(path)
     if tokens[0][0].startswith("@"):
@@ -469,11 +591,25 @@ def chain(dump: Dump, path: str, *, pointer_size: int = 8) -> Chain:
     hops: list[Hop] = [root_hop] if root_hop is not None else []
     pieces: list[str] = [root_name]
     at = root_name
+    typed_here = False                    # the cursor was chosen by _pointee, not read off cur_type
 
     for position, (name, index, cast) in enumerate(rest):
         raw = raw_parts(name)
         if raw is not None and position != len(rest) - 1:
             raise ChainError(f"bad path {path!r}: the raw segment {name} must be the last element")
+        bound = _opaque_bound(dump, hops[-1], cur_type) if raw is not None and cursor is None and hops and cur_type is not None else None
+        if raw is not None and bound is not None:
+            offset, raw_type = raw
+            size = PRIMITIVE_SIZES[raw_type]
+            last = hops[-1]
+            if offset + size > bound:
+                raise ChainError(f"{at}.{name} reaches byte 0x{offset + size:X} but {at} ({cur_type}) is 0x{bound:X} bytes")
+            ref = TypeRef(raw_type)
+            owner = last.member.owner if last.member is not None else str(cur_type)
+            member = Member(name, owner, ref, offset, size)
+            hops.append(Hop(name, offset, ref, False, member))
+            pieces.append(name)
+            break
         struct = _require_cursor(cursor, cur_type, at)
         if raw is not None:
             offset, raw_type = raw
@@ -494,19 +630,25 @@ def chain(dump: Dump, path: str, *, pointer_size: int = 8) -> Chain:
         at = f"{at}.{label}"
 
         if index is None:
-            hops.append(Hop(name, member.offset, member.type, member.type.is_pointer, member))
+            deref, via, typed_here = _hop_via(member.type, handles)
+            hops.append(Hop(name, member.offset, member.type, deref, member, via=via))
             cur_type = member.type
         elif member.array_dim > 1:
             if index >= member.array_dim:
                 raise ChainError(f"index {index} out of range for {struct.name}.{name}[{member.array_dim}]")
             stride = member.element_size
-            hops.append(Hop(label, member.offset + index * stride, member.type, member.type.is_pointer, member, index, stride))
+            deref, via, typed_here = _hop_via(member.type, handles)
+            hops.append(Hop(label, member.offset + index * stride, member.type, deref, member, index, stride, via=via))
             cur_type = member.type
-        elif member.type.name == "TArray" and len(member.type.sub_types) == 1:
-            elem = member.type.sub_types[0]
+        elif (member.type.name == "TArray" and len(member.type.sub_types) == 1) or member.type.family == "multicast_delegate":
+            if member.type.name == "TArray":
+                elem = member.type.sub_types[0]
+            else:
+                elem = TypeRef("FDelegateProperty_")
             stride = element_size(dump, elem, pointer_size)
+            deref, via, typed_here = _hop_via(elem, handles)
             hops.append(Hop(name, member.offset, member.type, True, member, note="read Data pointer"))
-            hops.append(Hop(f"[{index}]", index * stride, elem, elem.is_pointer, None, index, stride))
+            hops.append(Hop(f"[{index}]", index * stride, elem, deref, None, index, stride, via=via))
             cur_type = elem
         elif member.type.name in SPARSE_CONTAINERS and member.type.sub_types and not member.type.is_pointer:
             if member.type.name == "TMap":
@@ -516,28 +658,36 @@ def chain(dump: Dump, path: str, *, pointer_size: int = 8) -> Chain:
             else:
                 elem = member.type.sub_types[0]
             _, _, stride = set_element_layout(dump, elem, pointer_size)
+            deref, via, typed_here = _hop_via(elem, handles)
             hops.append(Hop(name, member.offset, member.type, True, member, note="read Elements.Data pointer"))
-            hops.append(Hop(f"[{index}]", index * stride, elem, elem.is_pointer, None, index, stride))
+            hops.append(Hop(f"[{index}]", index * stride, elem, deref, None, index, stride, via=via))
             cur_type = elem
         else:
             raise ChainError(f"{struct.name}.{name} is {member.type}, not an indexable array")
 
+        declared = _pointee(dump, cur_type, typed_here)
         if cast is not None:
-            declared = _struct_for(dump, cur_type)
-            if not cur_type.is_pointer or declared is None:
+            if not hops[-1].deref or declared is None:
                 raise ChainError(f"{at} is {cur_type}, not a pointer to a class or struct the dump defines: nothing to cast")
             target = dump.find_struct(cast)
             if target is None:
                 raise ChainError(f"cannot cast {at} to {cast!r}: not defined in the dump")
             if target is not declared and not target.is_subclass_of(declared.name):
                 raise ChainError(f"cannot cast {at} to {target.name}: it does not derive from {declared.name}")
-            cur_type = replace(cur_type, name=target.name, kind=target.kind)
             label = f"{label}({target.name})"
             at = f"{at}({target.name})"
-            hops[-1] = replace(hops[-1], type=cur_type, cast=target, note=f"deref as {target.name} (declared {declared.name}*)")
+            if typed_here:
+                note = f"deref as {target.name} (declared {declared.name})" if hops[-1].via is None else \
+                    f"resolve {hops[-1].via} handle as {target.name} (declared {declared.name})"
+                hops[-1] = replace(hops[-1], cast=target, note=note)
+                declared = target
+            else:
+                cur_type = replace(cur_type, name=target.name, kind=target.kind)
+                hops[-1] = replace(hops[-1], type=cur_type, cast=target, note=f"deref as {target.name} (declared {declared.name}*)")
+                declared = _struct_for(dump, cur_type)
 
         pieces.append(label)
-        cursor = _struct_for(dump, cur_type)
+        cursor = declared
 
     if not hops:
         raise ChainError(f"path {path!r} names a type but no member")

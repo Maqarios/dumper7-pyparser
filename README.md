@@ -102,6 +102,20 @@ where `<Engine>` and `<Location>` come from that repo's `Games/GameList.json` (e
   is `TPair<K, V>` (what a `TMap` slot holds): `type_of` returns the synthetic struct from
   `dump.pair_struct(K, V)` with `Key` and `Value` members. `TypeRef.is_pair` is true for such a ref
   (by value, not a pointer); `TypeRef.pair(K, V)` builds one.
+- Three more templates the dump never defines are served as synthetic structs, cached like the pair
+  (the same object for an equal ref; a pointer-typed ref gets none):
+  `TOptional<T>` has `Value: T` at 0 and, when the size the dump's members give this exact
+  `TOptional<T>` (`dump.observed_size_of(ref)`) is larger than `T`, `bIsSet: bool` right after it
+  (equal size is the intrusive unset state: `Value` only; never observed: `None`);
+  `FDelegateProperty_` has `Object: TWeakObjectPtr<UObject*>` at 0 and `FunctionName: FName` at 8, served
+  when the dump's members of it are `8 + FName` bytes (or it has none); `TFieldPath<...>` has
+  `ResolvedOwner: TWeakObjectPtr<UStruct*>` at 8 and `Path: TArray<FName>` at 16, served when its
+  members are 32 bytes (that field order is an engine hypothesis, not reflected).
+- `TypeRef.family` says what a type name means, whatever the unreliable kind letter: `array set map pair
+  class_ref interface weak soft soft_class lazy optional optional_untyped field_path delegate
+  multicast_delegate sparse_delegate name string utf8_string ansi_string text`, `""` for any other name.
+  `HANDLE_FAMILIES` (`weak soft soft_class lazy`: the first 8 bytes are a GObjects index and serial) and
+  `PLAIN_DEREF_FAMILIES` (`class_ref interface`: the first 8 bytes are an address) are exported from the package.
 
 ### Pointer chains
 
@@ -134,6 +148,12 @@ Offsets contract: `addr = base; for off in offsets[:-1]: addr = read_pointer(add
 chains. The result is the address *of* the final member; if `result_is_pointer` read it once more.
 Embedded structs are folded into a single offset.
 
+`Chain.handles` is a tuple of positions in `offsets`: `k` is in it when the 8 bytes read at `addr + offsets[k]`
+are a handle (`int32` GObjects index, `int32` serial), not an address. It is empty unless the chain was made with
+`handles=True`. For the last position (a chain that ends on a handle member) it is the read the caller makes
+because `result_is_pointer` is true. The matching `Hop` has `deref=True` and `via` set to the family
+(`"weak"`, `"soft"`, `"soft_class"`, `"lazy"`); `via` is `None` on every address hop.
+
 - Roots: a class/struct, `Owner::Member`, or an `OffsetsInfo.json` global (`GWorld`, `GObjects`,
   `GNames`, or any raw `OFFSET_*` key). Only `GWorld` is a pointer the chain can descend through.
 - Index steps: fixed C arrays and `TArray` (data pointer at +0, stride from the dump or a small
@@ -165,6 +185,19 @@ Embedded structs are folded into a single offset.
   index or cast, and must lie inside the struct (`offset + size <= struct.size`, else `ChainError`
   naming the size; after a cast the cast target's size, otherwise the declared struct's). The hop looks like a member's (a synthetic `Member`), so offsets fold as usual.
   Reading is allowed on any struct, class or pair slot; whether writing is safe is the caller's call.
+- `TSubclassOf<X>` and `TScriptInterface<X>` members are descended like pointers with no opt-in: the first 8
+  bytes are an address, and the next member is looked up in the dump's `UClass` (not `X`) respectively
+  `UObject` (not the interface). A cast on such a hop is checked against that class.
+- `chain(dump, path, handles=True)` also descends through `TWeakObjectPtr<X>`, `TSoftObjectPtr<X>`,
+  `TSoftClassPtr<X>` (typed `UClass`) and `TLazyObjectPtr<X>` members and container elements, in `X`. The
+  hop reads a handle, so the caller resolves it through GObjects instead of reading an address (`Chain.handles`,
+  `Hop.via`). Without `handles=True` (the default) descending through one is a `ChainError`, so a caller that only
+  knows `offsets` never reads handle bytes as a pointer.
+- A `FMulticastInlineDelegateProperty_` member indexes like a `TArray<FDelegateProperty_>`
+  (`Multi[0].FunctionName`); a fixed array of object pointers indexes, then dereferences (`Slots[2].Health`).
+- A raw segment is also accepted after a plain member whose type has no definition and no synthetic struct
+  (`FOptionalProperty_`, `FText`, ...), bounded by the member's size (one element's size for a fixed array, indexed or not:
+  `Arr.@0x04:int32` is element 0); not after a primitive, enum, name, string, container or handle pointer.
 - `find_paths(dump, src, dst, max_depth=3, include_subclasses=True, limit=50)` does a breadth-first
   search over member types and returns runnable chains, using `[0]` for array elements.
 

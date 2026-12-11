@@ -9,7 +9,7 @@ from typing import Any
 from . import _io, _parse
 from ._namespace import EMPTY, Namespace
 from .models import EnumDef, FileInfo, Function, Member, Struct
-from .types import TypeKind, TypeRef
+from .types import SYNTHETIC_TYPES, TypeKind, TypeRef
 
 _KINDS = ("classes", "structs", "enums", "functions", "offsets")
 
@@ -24,8 +24,8 @@ class Dump:
     ``dump.offsets.OFFSET_GWORLD``          -> ``int``
     """
 
-    __slots__ = ("_families", "_observed_alignments", "_observed_sizes", "_pairs", "_subclasses", "classes", "enums", "functions",
-                 "info", "offsets", "source", "structs")
+    __slots__ = ("_families", "_observed_alignments", "_observed_optionals", "_observed_sizes", "_pairs", "_subclasses", "_synthetics",
+                 "classes", "enums", "functions", "info", "offsets", "source", "structs")
 
     def __init__(
         self,
@@ -52,6 +52,8 @@ class Dump:
     def _link(self) -> None:
         self._observed_sizes: dict[str, int | None] | None = None
         self._observed_alignments: dict[str, int] | None = None
+        self._observed_optionals: dict[TypeRef, int | None] = {}
+        self._synthetics: dict[TypeRef, Struct | None] = {}
         self._pairs: dict[tuple[TypeRef, TypeRef, int], Struct] = {}
         self._subclasses: dict[Struct, tuple[Struct, ...]] | None = None
         self._families: dict[Struct, tuple[Struct, ...]] = {}
@@ -125,19 +127,102 @@ class Dump:
     def type_of(self, ref: TypeRef) -> Struct | EnumDef | None:
         """The definition a :class:`TypeRef` points at, or ``None`` for primitives/unknowns.
 
-        Templates have no definition in the dump, with one exception: ``TPair<K, V>``
-        (what a ``TMap`` slot holds) resolves to the synthetic struct of
-        :meth:`pair_struct`, so a chain can continue into ``.Key`` / ``.Value``.
+        Templates have no definition in the dump, with these exceptions, all served as cached synthetic
+        :class:`Struct` objects (the same object comes back for an equal ref; a pointer-typed ref gets none):
+
+        - ``TPair<K, V>`` (what a ``TMap`` slot holds): :meth:`pair_struct`, so a chain can continue into
+          ``.Key`` / ``.Value``.
+        - ``TOptional<T>``: ``Value: T`` at 0, plus ``bIsSet: bool`` at ``element_size(T)`` when the size the
+          dump's members give this exact ``TOptional<T>`` (:meth:`observed_size_of`) is larger than ``T``'s. An equal
+          size is the intrusive unset state: ``Value`` only. The struct's size is the observed size; ``None`` for a
+          ``TOptional<T>`` never observed as a plain member or whose ``T`` cannot be sized. ``T`` is sized with the
+          default 8-byte pointer (``type_of`` has no pointer-size argument, and the cache is keyed by ref alone).
+        - ``FDelegateProperty_`` (one delegate, what a multicast delegate holds an array of): ``Object:
+          TWeakObjectPtr<UObject*>`` at 0 and ``FunctionName: FName`` at 8, sized 8 + the dump's ``FName`` size.
+          Served only when the dump's plain members of that type have exactly that size, or when it has none.
+        - ``TFieldPath<...>``: ``ResolvedOwner: TWeakObjectPtr<UStruct*>`` at 8 and ``Path: TArray<FName>`` at 16,
+          served only when the dump's plain members of the type are 32 bytes. The field order is an engine
+          hypothesis (the dump reflects no member of it), checked in game by whoever reads it.
         """
-        if ref.name == "TPair" and ref.is_pair:               # the name first: every other ref skips the property call
-            return self.pair_struct(ref.sub_types[0], ref.sub_types[1])
+        name = ref.name
+        if name in SYNTHETIC_TYPES:                           # one set test: every other ref pays nothing more
+            if name == "TPair":
+                if ref.is_pair:
+                    return self.pair_struct(ref.sub_types[0], ref.sub_types[1])
+            elif not ref.is_pointer:
+                synthetic = self._synthetic_struct(ref)
+                if synthetic is not None:
+                    return synthetic
         if ref.kind is TypeKind.CLASS:
-            return self.classes.get(ref.name) or self.structs.get(ref.name)
+            return self.classes.get(name) or self.structs.get(name)
         if ref.kind is TypeKind.STRUCT:
-            return self.structs.get(ref.name) or self.classes.get(ref.name)
+            return self.structs.get(name) or self.classes.get(name)
         if ref.kind is TypeKind.ENUM:
-            return self.enums.get(ref.name)
+            return self.enums.get(name)
         return None
+
+    def _synthetic_struct(self, ref: TypeRef) -> Struct | None:
+        """The cached synthetic struct of a ``TOptional`` / ``FDelegateProperty_`` / ``TFieldPath`` ref, or ``None``."""
+        cache = self._synthetics
+        if ref in cache:
+            return cache[ref]
+        name = ref.name
+        if name == "TOptional":
+            built = self._optional_struct(ref)
+        else:
+            sizes = self._observed_sizes
+            if sizes is None:
+                sizes = self._observe()[0]
+            if name == "FDelegateProperty_":
+                built = self._delegate_struct(ref, sizes)
+            else:
+                built = self._field_path_struct(ref, sizes)
+        cache[ref] = built
+        return built
+
+    def _make_struct(self, ref: TypeRef, size: int, members: list[Member]) -> Struct:
+        text = str(ref)
+        return Struct(text, TypeKind.STRUCT, size, (), Namespace({m.name: m for m in members}, label=text), _dump=self)
+
+    def _optional_struct(self, ref: TypeRef) -> Struct | None:
+        from .chains import ChainError, element_size
+
+        if not ref.sub_types:
+            return None
+        total = self.observed_size_of(ref)
+        if not total:
+            return None
+        inner = ref.sub_types[0]
+        try:
+            size = element_size(self, inner)
+        except ChainError:
+            return None
+        if total < size:
+            return None
+        owner = str(ref)
+        members = [Member("Value", owner, inner, 0, size)]
+        if total > size:
+            members.append(Member("bIsSet", owner, TypeRef("bool"), size, 1))
+        return self._make_struct(ref, total, members)
+
+    def _delegate_struct(self, ref: TypeRef, sizes: dict[str, int | None]) -> Struct | None:
+        fname = sizes.get("FName")
+        if not fname:
+            return None
+        size = 8 + fname
+        if "FDelegateProperty_" in sizes and sizes["FDelegateProperty_"] != size:    # a plain member exists and disagrees
+            return None
+        owner = str(ref)
+        weak = TypeRef("TWeakObjectPtr", TypeKind.DEFAULT, "", (TypeRef("UObject", TypeKind.CLASS, "*"),))
+        return self._make_struct(ref, size, [Member("Object", owner, weak, 0, 8), Member("FunctionName", owner, TypeRef("FName"), 8, fname)])
+
+    def _field_path_struct(self, ref: TypeRef, sizes: dict[str, int | None]) -> Struct | None:
+        if sizes.get("TFieldPath") != 32:
+            return None
+        owner = str(ref)
+        weak = TypeRef("TWeakObjectPtr", TypeKind.DEFAULT, "", (TypeRef("UStruct", TypeKind.CLASS, "*"),))
+        path = TypeRef("TArray", TypeKind.CLASS, "", (TypeRef("FName"),))
+        return self._make_struct(ref, 32, [Member("ResolvedOwner", owner, weak, 8, 8), Member("Path", owner, path, 16, 16)])
 
     def pair_struct(self, key: TypeRef, value: TypeRef, pointer_size: int = 8) -> Struct:
         """The ``TPair<key, value>`` a ``TMap`` slot holds, as a synthetic :class:`Struct`.
@@ -214,21 +299,46 @@ class Dump:
         return result
 
     def _observe(self) -> tuple[dict[str, int | None], dict[str, int]]:
-        """One pass over every own member: build and return the size and alignment tables together."""
+        """One pass over every own member: build and return the size and alignment tables together.
+
+        ``TOptional`` members also fill the table :meth:`observed_size_of` reads, keyed by the full type; no other
+        name adds work (one name comparison per member).
+        """
         sizes: dict[str, int | None] = {}
         aligns: dict[str, int] = {}
+        optionals: dict[TypeRef, int | None] = {}
         for ns in (self.classes, self.structs):
             for struct in ns.values():
                 for member in struct.own_members.values():
                     ref = member.type
                     if ref.is_pointer or member.bit_offset is not None:
                         continue
-                    aligns[ref.name] = gcd(aligns.get(ref.name, 0), member.offset)
-                    if member.array_dim == 1 and sizes.setdefault(ref.name, member.size) != member.size:
-                        sizes[ref.name] = None
+                    name = ref.name
+                    aligns[name] = gcd(aligns.get(name, 0), member.offset)
+                    if member.array_dim == 1:
+                        if sizes.setdefault(name, member.size) != member.size:
+                            sizes[name] = None
+                        if name == "TOptional" and optionals.setdefault(ref, member.size) != member.size:
+                            optionals[ref] = None
         self._observed_sizes = sizes
         self._observed_alignments = aligns
+        self._observed_optionals = optionals
         return sizes, aligns
+
+    def observed_size_of(self, ref: TypeRef) -> int | None:
+        """Byte size the dump's members give this exact type, or ``None``.
+
+        ``TOptional<T>`` is observed per full type (name, arguments, kind, ...): its size depends on ``T``, so the
+        name-keyed :meth:`observed_size` would mix them all. The members counted are the plain ones (no pointers,
+        bitfields or fixed arrays); ``None`` for a ``TOptional<T>`` never seen as such a member or seen with two
+        sizes. Any other type is observed by name: ``observed_size(ref.name)``. The tables are built on the first
+        call of any ``observed_*`` method.
+        """
+        if ref.name == "TOptional":
+            if self._observed_sizes is None:
+                self._observe()
+            return self._observed_optionals.get(ref)
+        return self.observed_size(ref.name)
 
     def observed_size(self, name: str) -> int | None:
         """Byte size the dump's members give the type ``name``, or ``None``.
