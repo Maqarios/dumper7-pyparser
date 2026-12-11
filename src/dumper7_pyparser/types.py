@@ -28,6 +28,44 @@ class TypeKind(str, Enum):
             raise DumpFormatError(f"unknown type kind letter {letter!r}") from None
 
 
+# What a type NAME means in dump vocabulary, one string per row (``TypeRef.family``). Independent of the kind
+# letter, which Dumper-7 sets inconsistently on templates (``TSubclassOf`` is ``C``, ``TWeakObjectPtr`` is ``D``).
+_FAMILIES: dict[str, str] = {
+    "TArray": "array",
+    "TSet": "set",
+    "TMap": "map",
+    "TPair": "pair",
+    "TSubclassOf": "class_ref",
+    "TScriptInterface": "interface",
+    "TWeakObjectPtr": "weak",
+    "TSoftObjectPtr": "soft",
+    "TSoftClassPtr": "soft_class",
+    "TLazyObjectPtr": "lazy",
+    "TOptional": "optional",
+    "FOptionalProperty_": "optional_untyped",
+    "TFieldPath": "field_path",
+    "FDelegateProperty_": "delegate",
+    "FMulticastInlineDelegateProperty_": "multicast_delegate",
+    "FMulticastSparseDelegateProperty_": "sparse_delegate",
+    "FName": "name",
+    "FString": "string",
+    "FUtf8StrProperty_": "utf8_string",
+    "FAnsiStrProperty_": "ansi_string",
+    "FText": "text",
+}
+
+# Families whose first 8 bytes are a (int32 index, int32 serial) handle into GObjects, not an address: a hop through
+# one needs a resolver, so ``chains.chain`` takes it only with ``handles=True``.
+HANDLE_FAMILIES: frozenset[str] = frozenset({"weak", "soft", "soft_class", "lazy"})
+
+# Families whose first 8 bytes are a plain object address: ``TSubclassOf`` (a ``UClass*``) and ``TScriptInterface``
+# (the object pointer; the interface pointer follows). ``chains.chain`` descends through them with no opt-in.
+PLAIN_DEREF_FAMILIES: frozenset[str] = frozenset({"class_ref", "interface"})
+
+# Type names ``Dump.type_of`` can serve as a synthetic struct (see ``Dump.type_of``); one membership test guards them all.
+SYNTHETIC_TYPES: frozenset[str] = frozenset({"TPair", "TOptional", "FDelegateProperty_", "TFieldPath"})
+
+
 @dataclass(frozen=True, slots=True)
 class TypeRef:
     """One ``[typeName, kind, extendedType, [subTypes...]]`` array.
@@ -57,6 +95,24 @@ class TypeRef:
     @property
     def is_template(self) -> bool:
         return bool(self.sub_types)
+
+    @property
+    def family(self) -> str:
+        """What the type NAME means, one of the values of the table below, or ``""`` for any other name.
+
+        ``array`` ``TArray``, ``set`` ``TSet``, ``map`` ``TMap``, ``pair`` ``TPair``, ``class_ref`` ``TSubclassOf``,
+        ``interface`` ``TScriptInterface``, ``weak`` ``TWeakObjectPtr``, ``soft`` ``TSoftObjectPtr``, ``soft_class``
+        ``TSoftClassPtr``, ``lazy`` ``TLazyObjectPtr``, ``optional`` ``TOptional``, ``optional_untyped``
+        ``FOptionalProperty_``, ``field_path`` ``TFieldPath``, ``delegate`` ``FDelegateProperty_``,
+        ``multicast_delegate`` ``FMulticastInlineDelegateProperty_``, ``sparse_delegate``
+        ``FMulticastSparseDelegateProperty_``, ``name`` ``FName``, ``string`` ``FString``, ``utf8_string``
+        ``FUtf8StrProperty_``, ``ansi_string`` ``FAnsiStrProperty_``, ``text`` ``FText``.
+
+        A pure function of ``name``: the kind letter, pointer-ness and template arguments play no part (test
+        :attr:`is_pointer` as well). Computed on each access (one dict lookup), never stored.
+        :data:`HANDLE_FAMILIES` and :data:`PLAIN_DEREF_FAMILIES` group the object-pointer-like ones.
+        """
+        return _FAMILIES.get(self.name, "")
 
     @property
     def is_pair(self) -> bool:

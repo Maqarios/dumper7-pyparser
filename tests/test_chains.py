@@ -3,6 +3,7 @@ import shutil
 import pytest
 
 from dumper7_pyparser import Dump, load_dump
+from dumper7_pyparser.models import Struct
 from dumper7_pyparser.__main__ import main
 from dumper7_pyparser.chains import (
     RAW_TYPES, Chain, ChainError, alignment, chain, element_size, find_paths, pair_layout, pair_struct, parse_path,
@@ -696,3 +697,572 @@ def test_raw_segment_on_the_fixture_dump(dump: Dump):
 ])
 def test_raw_parts(token, expected):
     assert raw_parts(token) == expected
+
+
+# -- object-pointer-like members, handles, synthetic structs ---------------------------------------
+
+
+def _ptr(name: str) -> TypeRef:
+    return TypeRef(name, "C", "*")
+
+
+def _tmpl(name: str, *args: TypeRef, kind: str = "D") -> TypeRef:
+    return TypeRef(name, kind, "", args)
+
+
+def _exotic(fname: int = 8, *, delegate: bool = True, optionals: bool = True, field_path: int | None = 32):
+    """UObject / UClass / AFoo (< UObject) / ABar (< AFoo) and an ``AOwner`` holding one member of each exotic type.
+
+    ``fname`` is the FName width (8, or PAYDAY 3's 12); sizes that depend on it follow.
+    """
+    f, i32, i64, boolean = TypeRef("float"), TypeRef("int32"), TypeRef("int64"), TypeRef("bool")
+    name, foo = TypeRef("FName"), _ptr("AFoo")
+    weak, soft = _tmpl("TWeakObjectPtr", foo), _tmpl("TSoftObjectPtr", foo)
+    soft_class, lazy = _tmpl("TSoftClassPtr", _ptr("UClass")), _tmpl("TLazyObjectPtr", foo)
+    class_ref = _tmpl("TSubclassOf", foo, kind="C")
+    iface = _tmpl("TScriptInterface", _ptr("IFoo"))
+    owner = [
+        ("Weak", weak, 0x20, 8), ("Soft", soft, 0x28, 40), ("SoftClass", soft_class, 0x50, 40), ("Lazy", lazy, 0x78, 24),
+        ("ClassRef", class_ref, 0x90, 8), ("Iface", iface, 0x98, 16), ("Items", _tmpl("TArray", weak, kind="C"), 0xA8, 16),
+        ("SoftMap", _tmpl("TMap", name, soft, kind="C"), 0xB8, 80), ("Slots", foo, 0x108, 32, 4),
+        ("WeakSlots", weak, 0x128, 32, 4), ("Classes", class_ref, 0x148, 16, 2),
+        ("Multi", TypeRef("FMulticastInlineDelegateProperty_"), 0x160, 16),
+        ("Tag", name, 0x170, fname),
+        ("Opaque", TypeRef("FOptionalProperty_"), 0x200, 0x30), ("OpaqueArr", TypeRef("FOptionalProperty_"), 0x240, 0x20, 2),
+        ("OpaqueItems", _tmpl("TArray", TypeRef("FOptionalProperty_"), kind="C"), 0x270, 16),
+        ("WeakMap", _tmpl("TMap", name, weak, kind="C"), 0x280, 80),
+        ("Sets", _tmpl("TSet", weak, kind="C"), 0x2D0, 80),
+    ]
+    if delegate:
+        owner.append(("Single", TypeRef("FDelegateProperty_"), 0x320, 8 + fname))
+        owner.append(("DelegateMap", _tmpl("TMap", name, TypeRef("FMulticastInlineDelegateProperty_"), kind="C"), 0x350, 80))
+    if optionals:
+        opt = lambda t: _tmpl("TOptional", t)       # noqa: E731
+        owner += [("OptF", opt(f), 0x3A0, 8), ("OptI64", opt(i64), 0x3A8, 16), ("OptP", opt(foo), 0x3B8, 8),
+                  ("OptItems", _tmpl("TArray", opt(i32), kind="C"), 0x3C0, 16)]
+    if field_path:
+        owner.append(("Path", _tmpl("TFieldPath", TypeRef("FProperty", "S")), 0x3D0, field_path))
+    return _model_dump(
+        _classes=("UObject", "UClass", "AFoo", "ABar", "AOwner"),
+        _parents={"UClass": ("UObject",), "AFoo": ("UObject",), "ABar": ("AFoo",), "AOwner": ("UObject",)},
+        _sizes={"UObject": 0x20, "UClass": 0x40, "AFoo": 0x40, "ABar": 0x50, "AOwner": 0x400},
+        UObject=[("Name", name, 8, fname)],
+        UClass=[("ClassDefaultObject", _ptr("UObject"), 0x30, 8)],
+        AFoo=[("Health", f, 0x20, 4), ("Flag", boolean, 0x24, 1), ("Buddy", weak, 0x28, 8)],
+        ABar=[("Armor", f, 0x40, 4)],
+        AOwner=owner,
+    )
+
+
+# -- the default is unchanged ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("path, match", [
+    ("AOwner.Weak.Health", "not a class or struct"),
+    ("AOwner.Soft.Health", "not a class or struct"),
+    ("AOwner.SoftClass.ClassDefaultObject", "not a class or struct"),
+    ("AOwner.Lazy.Health", "not a class or struct"),
+    ("AOwner.Items[3].Health", "not a class or struct"),
+    ("AOwner.WeakSlots[1].Health", "not a class or struct"),
+    ("AOwner.SoftMap[2].Value.Health", "not a class or struct"),
+    ("AOwner.Weak(ABar).Armor", "nothing to cast"),
+    ("AOwner.Items[3](ABar)", "nothing to cast"),
+])
+def test_handle_hops_are_refused_by_default(path, match):
+    d = _exotic()
+    with pytest.raises(ChainError, match=match):
+        chain(d, path)
+    with pytest.raises(ChainError, match=match):
+        chain(d, path, handles=False)
+
+
+def test_default_chain_ending_on_a_handle_member_is_unchanged():
+    d = _exotic()
+    for path in ("AOwner.Weak", "AOwner.Soft", "AOwner.Lazy", "AOwner.Items[3]", "AOwner.WeakSlots[1]", "AOwner.SoftMap[2].Value"):
+        c = chain(d, path)
+        assert not c.result_is_pointer and c.handles == () and all(h.via is None for h in c.hops)
+    assert chain(d, "AOwner.Items[3]").offsets == [0xA8, 24]
+    assert chain(d, "AOwner.Weak").hops[0].deref is False
+
+
+# -- handles=True --------------------------------------------------------------------------------------
+
+
+def test_weak_member_hop_with_handles():
+    d = _exotic()
+    c = chain(d, "AOwner.Weak.Health", handles=True)
+    assert c.path == "AOwner.Weak.Health"
+    assert [(h.label, h.offset, h.deref, h.via) for h in c.hops] == [("Weak", 0x20, True, "weak"), ("Health", 0x20, False, None)]
+    assert c.offsets == [0x20, 0x20] and c.handles == (0,)
+    assert c.hops[0].member is d.classes.AOwner.members["Weak"] and str(c.hops[0].type) == "TWeakObjectPtr<AFoo*>"
+    assert "deref" in c.hops[0].describe() and "weak" in c.hops[0].describe()
+    assert c.result_type == TypeRef("float") and not c.result_is_pointer
+
+
+def test_chain_may_end_on_a_handle_member():
+    d = _exotic()
+    c = chain(d, "AOwner.Weak", handles=True)
+    assert c.offsets == [0x20] and c.handles == (0,) and c.result_is_pointer and c.hops[0].via == "weak"
+
+
+def test_weak_element_of_a_tarray_with_handles():
+    d = _exotic()
+    c = chain(d, "AOwner.Items[3]", handles=True)
+    assert [(h.label, h.offset, h.deref, h.via, h.stride, h.index) for h in c.hops] == [
+        ("Items", 0xA8, True, None, None, None), ("[3]", 24, True, "weak", 8, 3)]
+    assert c.offsets == [0xA8, 24] and c.handles == (1,) and c.result_is_pointer
+    deeper = chain(d, "AOwner.Items[3].Health", handles=True)
+    assert deeper.offsets == [0xA8, 24, 0x20] and deeper.handles == (1,)
+    assert chain(d, "AOwner.Items[3](ABar).Armor", handles=True).offsets == [0xA8, 24, 0x40]
+    assert chain(d, "AOwner.Items[1].Health", handles=True).offsets == [0xA8, 8, 0x20]       # a handle is 8 bytes whatever pointer_size says
+
+
+def test_handle_in_a_map_value_is_a_member_hop():
+    d = _exotic()
+    c = chain(d, "AOwner.SoftMap[2].Value.Health", handles=True)
+    stride = c.hops[1].stride
+    value = c.hops[2]
+    assert (value.label, value.deref, value.via) == ("Value", True, "soft")
+    assert c.offsets == [0xB8, 2 * stride + value.offset, 0x20] and c.handles == (1,)
+    assert chain(d, "AOwner.WeakMap[0].Value.Health", handles=True).handles == (1,)
+    end = chain(d, "AOwner.SoftMap[2].Value", handles=True)
+    assert end.handles == (1,) and end.result_is_pointer
+
+
+def test_handle_elements_of_tset_fixed_arrays_and_other_families():
+    d = _exotic()
+    c = chain(d, "AOwner.Sets[1].Health", handles=True)
+    assert c.handles == (1,) and c.hops[1].via == "weak"
+    c = chain(d, "AOwner.WeakSlots[2].Health", handles=True)
+    assert c.offsets == [0x128 + 16, 0x20] and c.handles == (0,) and c.hops[0].stride == 8
+    with pytest.raises(ChainError, match="out of range"):
+        chain(d, "AOwner.WeakSlots[4].Health", handles=True)
+    lazy = chain(d, "AOwner.Lazy.Health", handles=True)
+    assert lazy.hops[0].via == "lazy" and lazy.offsets == [0x78, 0x20]
+    soft = chain(d, "AOwner.Soft.Health", handles=True)
+    assert soft.hops[0].via == "soft" and soft.offsets == [0x28, 0x20]
+
+
+def test_soft_class_hop_is_typed_uclass_not_its_argument():
+    d = _exotic()
+    c = chain(d, "AOwner.SoftClass.ClassDefaultObject", handles=True)
+    assert c.hops[0].via == "soft_class" and c.offsets == [0x50, 0x30] and c.handles == (0,)
+    assert str(c.result_type) == "UObject*" and c.result_is_pointer
+    with pytest.raises(ChainError, match="has no member 'Health'"):
+        chain(d, "AOwner.SoftClass.Health", handles=True)
+
+
+def test_a_cast_on_a_handle_hop_is_validated_against_the_template_class():
+    d = _exotic()
+    c = chain(d, "AOwner.Weak(ABar).Armor", handles=True)
+    assert c.offsets == [0x20, 0x40] and c.handles == (0,)
+    hop = c.hops[0]
+    assert hop.cast is d.classes.ABar and hop.via == "weak" and hop.deref and "ABar" in hop.describe()
+    assert c.path == "AOwner.Weak(ABar).Armor"
+    assert chain(d, "AOwner.Weak(AFoo).Health", handles=True).hops[0].cast is d.classes.AFoo     # the declared class itself
+    with pytest.raises(ChainError, match="does not derive from AFoo"):
+        chain(d, "AOwner.Weak(UClass).ClassDefaultObject", handles=True)
+    with pytest.raises(ChainError, match="not defined in the dump"):
+        chain(d, "AOwner.Weak(ANope).Health", handles=True)
+    with pytest.raises(ChainError, match="has no member 'Armor'"):
+        chain(d, "AOwner.Weak.Armor", handles=True)                                             # AFoo lacks it without the cast
+    with pytest.raises(ChainError, match="nothing to cast"):
+        chain(d, "AOwner.SoftMap[1](ABar)", handles=True)                                        # a pair slot is no handle
+
+
+def test_via_is_none_on_every_plain_hop_and_handles_is_empty():
+    d = _exotic()
+    c = chain(d, "AOwner.Items[3]")
+    assert all(h.via is None for h in c.hops) and c.handles == ()
+    c = chain(d, "AOwner.Slots[2].Health")
+    assert all(h.via is None for h in c.hops) and c.handles == ()
+
+
+def test_handles_property_lists_every_handle_read_in_order():
+    d = _exotic()
+    c = chain(d, "AOwner.Items[3].Health", handles=True)
+    assert c.offsets == [0xA8, 24, 0x20] and c.handles == (1,)
+    two = chain(d, "AOwner.WeakMap[0].Value.Health", handles=True)
+    assert len(two.offsets) == 3 and two.handles == (1,)
+    chained = chain(d, "AOwner.Weak.Buddy.Health", handles=True)                              # handle after handle
+    assert chained.offsets == [0x20, 0x28, 0x20] and chained.handles == (0, 1)
+    after_plain = chain(d, "AOwner.Slots[1].Buddy.Health", handles=True)                      # an address read, then a handle
+    assert after_plain.offsets == [0x108 + 8, 0x28, 0x20] and after_plain.handles == (1,)
+    assert chain(d, "AOwner.Weak.Buddy", handles=True).handles == (0, 1)                      # ending on a handle: its read is last
+
+
+# -- TSubclassOf / TScriptInterface: plain derefs, no opt-in ----------------------------------------------
+
+
+def test_class_ref_is_a_plain_deref_typed_uclass():
+    d = _exotic()
+    c = chain(d, "AOwner.ClassRef.ClassDefaultObject")
+    assert c.offsets == [0x90, 0x30] and c.handles == ()
+    hop = c.hops[0]
+    assert (hop.deref, hop.via, hop.cast) == (True, None, None) and str(hop.type) == "TSubclassOf<AFoo*>"
+    assert c.result_is_pointer and str(c.result_type) == "UObject*"
+    with pytest.raises(ChainError, match="has no member 'Health'"):                                # the pointee is a UClass, not an AFoo
+        chain(d, "AOwner.ClassRef.Health")
+    assert chain(d, "AOwner.ClassRef.Name").offsets == [0x90, 8]                                  # inherited from UObject
+    assert chain(d, "AOwner.ClassRef").result_is_pointer
+
+
+def test_class_ref_cast_is_validated_against_uclass():
+    d = _exotic()
+    assert chain(d, "AOwner.ClassRef(UClass).ClassDefaultObject").hops[0].cast is d.classes.UClass
+    with pytest.raises(ChainError, match="does not derive from UClass"):
+        chain(d, "AOwner.ClassRef(AFoo).Health")
+    with pytest.raises(ChainError, match="does not derive from UClass"):
+        chain(d, "AOwner.ClassRef(ABar).Armor")
+
+
+def test_class_ref_elements_of_fixed_arrays_and_missing_uclass():
+    d = _exotic()
+    c = chain(d, "AOwner.Classes[1].ClassDefaultObject")
+    assert c.offsets == [0x148 + 8, 0x30] and c.hops[0].stride == 8
+    bare = _model_dump(_classes=("AOwner",), AOwner=[("ClassRef", _tmpl("TSubclassOf", _ptr("AFoo"), kind="C"), 0, 8)])
+    with pytest.raises(ChainError, match="not defined in the dump"):
+        chain(bare, "AOwner.ClassRef.Anything")
+
+
+def test_interface_is_a_plain_deref_typed_uobject():
+    d = _exotic()
+    c = chain(d, "AOwner.Iface.Name")
+    assert c.offsets == [0x98, 8] and c.handles == () and c.hops[0].deref and c.hops[0].via is None
+    with pytest.raises(ChainError, match="has no member 'Health'"):
+        chain(d, "AOwner.Iface.Health")
+    cast = chain(d, "AOwner.Iface(AFoo).Health")                                                   # a UObject subclass
+    assert cast.offsets == [0x98, 0x20] and cast.hops[0].cast is d.classes.AFoo
+    assert chain(d, "AOwner.Iface(UObject).Name").offsets == [0x98, 8]
+    with pytest.raises(ChainError, match="not defined in the dump"):
+        chain(d, "AOwner.Iface(IFoo).Name")                                                        # the interface is in no parent chain
+
+
+def test_class_ref_and_interface_need_no_handles_flag():
+    d = _exotic()
+    assert chain(d, "AOwner.ClassRef.Name", handles=True).offsets == chain(d, "AOwner.ClassRef.Name").offsets
+
+
+# -- fixed arrays of object pointers -------------------------------------------------------------------
+
+
+def test_fixed_array_of_object_pointers_is_indexed_then_dereferenced():
+    d = _exotic()
+    c = chain(d, "AOwner.Slots[2].Health")
+    assert [(h.label, h.offset, h.deref, h.stride, h.index) for h in c.hops] == [
+        ("Slots[2]", 0x108 + 16, True, 8, 2), ("Health", 0x20, False, None, None)]
+    assert c.offsets == [0x118, 0x20]
+    assert chain(d, "AOwner.Slots[3]").result_is_pointer
+    assert chain(d, "AOwner.Slots[2](ABar).Armor").offsets == [0x118, 0x40]
+    assert chain(d, "AOwner.Slots[2].Health", pointer_size=4).offsets == [0x118, 0x20]     # the member's own element size decides
+    with pytest.raises(ChainError, match="out of range"):
+        chain(d, "AOwner.Slots[4].Health")
+
+
+# -- multicast delegates ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fname", [8, 12])
+def test_multicast_delegate_indexes_like_a_tarray_of_delegates(fname):
+    d = _exotic(fname)
+    stride = 8 + fname
+    c = chain(d, "AOwner.Multi[2].FunctionName")
+    assert [(h.label, h.offset, h.deref, h.stride) for h in c.hops] == [
+        ("Multi", 0x160, True, None), ("[2]", 2 * stride, False, stride), ("FunctionName", 8, False, None)]
+    assert c.hops[0].note == "read Data pointer" and c.offsets == [0x160, 2 * stride + 8]
+    assert str(c.result_type) == "FName"
+    obj = chain(d, "AOwner.Multi[0].Object")
+    assert obj.offsets == [0x160, 0] and str(obj.result_type) == "TWeakObjectPtr<UObject*>"
+    assert chain(d, "AOwner.Multi[1]").hops[-1].type.name == "FDelegateProperty_"
+    with pytest.raises(ChainError, match=r"add an index"):
+        chain(d, "AOwner.Multi.FunctionName")
+
+
+def test_multicast_delegate_as_a_map_value():
+    d = _exotic()
+    c = chain(d, "AOwner.DelegateMap[1].Value[2].FunctionName")
+    assert c.offsets[0] == 0x350 and len(c.offsets) == 3 and c.offsets[2] == 2 * 16 + 8 and str(c.result_type) == "FName"
+
+
+def test_a_weak_object_in_a_delegate_is_a_handle_hop_with_handles():
+    d = _exotic()
+    c = chain(d, "AOwner.Multi[1].Object.Name", handles=True)
+    assert c.hops[-2].via == "weak" and c.handles == (1,) and c.offsets == [0x160, 16, 8]
+    with pytest.raises(ChainError, match="not a class or struct"):
+        chain(d, "AOwner.Multi[1].Object.Name")
+
+
+def test_a_multicast_delegate_without_the_delegate_struct_is_unsizable():
+    no_fname = _model_dump(_classes=("AOwner",), AOwner=[("Multi", TypeRef("FMulticastInlineDelegateProperty_"), 0, 16)])
+    with pytest.raises(ChainError, match="unknown element size"):
+        chain(no_fname, "AOwner.Multi[1].FunctionName")
+
+
+# -- synthetic structs ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fname", [8, 12])
+def test_delegate_struct(fname):
+    d = _exotic(fname)
+    member = d.classes.AOwner.members["Single"]
+    s = d.type_of(member.type)
+    assert isinstance(s, Struct) and s.size == member.size == 8 + fname and s.kind is TypeKind.STRUCT
+    assert [(m.name, m.offset, m.size, str(m.type), m.owner) for m in s.members.values()] == [
+        ("Object", 0, 8, "TWeakObjectPtr<UObject*>", "FDelegateProperty_"),
+        ("FunctionName", 8, fname, "FName", "FDelegateProperty_")]
+    assert d.type_of(member.type) is s and s._dump is d                                        # cached; the dump is linked
+    c = chain(d, "AOwner.Single.FunctionName")
+    assert c.offsets == [0x320 + 8] and str(c.result_type) == "FName"
+    assert element_size(d, member.type) == 8 + fname
+
+
+def test_delegate_struct_is_not_served_when_the_observed_size_disagrees():
+    d = _exotic(8)
+    wrong = _model_dump(AOwner=[("Single", TypeRef("FDelegateProperty_"), 0, 24), ("Tag", TypeRef("FName"), 0x20, 8)], _classes=("AOwner",))
+    assert wrong.type_of(TypeRef("FDelegateProperty_")) is None
+    noname = _model_dump(AOwner=[("Single", TypeRef("FDelegateProperty_"), 0, 16)], _classes=("AOwner",))
+    assert noname.type_of(TypeRef("FDelegateProperty_")) is None                               # FName never observed
+    assert d.type_of(TypeRef("FDelegateProperty_")) is not None
+
+
+def test_delegate_struct_served_from_the_fname_size_when_no_plain_member_exists():
+    only_multi = _model_dump(_classes=("AOwner",), AOwner=[
+        ("Multi", TypeRef("FMulticastInlineDelegateProperty_"), 0, 16), ("Tag", TypeRef("FName"), 0x10, 12)])
+    s = only_multi.type_of(TypeRef("FDelegateProperty_"))
+    assert s is not None and s.size == 20 and s.members["FunctionName"].size == 12
+    assert chain(only_multi, "AOwner.Multi[1].FunctionName").offsets == [0, 20 + 8]
+    # two plain members that disagree: refused, not guessed
+    odd = _model_dump(_classes=("AOwner",), AOwner=[
+        ("A", TypeRef("FDelegateProperty_"), 0, 16), ("B", TypeRef("FDelegateProperty_"), 0x20, 20), ("Tag", TypeRef("FName"), 0x40, 8)])
+    assert odd.type_of(TypeRef("FDelegateProperty_")) is None
+
+
+def test_field_path_struct():
+    d = _exotic()
+    member = d.classes.AOwner.members["Path"]
+    s = d.type_of(member.type)
+    assert isinstance(s, Struct) and s.size == 32
+    assert [(m.name, m.offset, m.size, str(m.type)) for m in s.members.values()] == [
+        ("ResolvedOwner", 8, 8, "TWeakObjectPtr<UStruct*>"), ("Path", 16, 16, "TArray<FName>")]
+    assert d.type_of(member.type) is s
+    assert chain(d, "AOwner.Path.Path[1]").offsets == [0x3D0 + 16, 8] and str(chain(d, "AOwner.Path.Path[1]").result_type) == "FName"
+    assert chain(d, "AOwner.Path.ResolvedOwner").offsets == [0x3D0 + 8]
+    assert element_size(d, member.type) == 32
+    assert _exotic(field_path=24).type_of(member.type) is None                                 # not the 32-byte shape
+    assert _exotic(field_path=None).type_of(TypeRef("TFieldPath")) is None
+
+
+@pytest.mark.parametrize("ref", [
+    TypeRef("FDelegateProperty_", "D", "*"), TypeRef("TFieldPath", "D", "*"),
+    TypeRef("TOptional", "D", "*", (TypeRef("float"),)), TypeRef("TOptional", "D", "*", (TypeRef("float"),), True),
+])
+def test_pointer_typed_refs_never_get_a_synthetic_struct(ref):
+    assert _exotic().type_of(ref) is None
+
+
+def test_optional_with_a_set_flag():
+    d = _exotic()
+    ref = d.classes.AOwner.members["OptF"].type
+    s = d.type_of(ref)
+    assert isinstance(s, Struct) and s.size == 8 and s.kind is TypeKind.STRUCT
+    assert [(m.name, m.offset, m.size, str(m.type)) for m in s.members.values()] == [("Value", 0, 4, "float"), ("bIsSet", 4, 1, "bool")]
+    assert d.type_of(ref) is s
+    big = d.type_of(d.classes.AOwner.members["OptI64"].type)
+    assert big.size == 16 and [(m.name, m.offset) for m in big.members.values()] == [("Value", 0), ("bIsSet", 8)]
+    c = chain(d, "AOwner.OptF.bIsSet")
+    assert c.offsets == [0x3A0 + 4] and c.result_type == TypeRef("bool")
+    assert chain(d, "AOwner.OptI64.Value").offsets == [0x3A8]
+    assert element_size(d, ref) == 8 and element_size(d, d.classes.AOwner.members["OptI64"].type) == 16
+
+
+def test_optional_with_an_intrusive_unset_state_has_only_a_value():
+    d = _exotic()
+    ref = d.classes.AOwner.members["OptP"].type
+    s = d.type_of(ref)
+    assert s.size == 8 and list(s.members) == ["Value"] and s.members["Value"].size == 8 and s.members["Value"].type.is_pointer
+    c = chain(d, "AOwner.OptP.Value.Health")
+    assert c.offsets == [0x3B8, 0x20]
+    with pytest.raises(ChainError, match="has no member 'bIsSet'"):
+        chain(d, "AOwner.OptP.bIsSet")
+
+
+def test_unobserved_optional_stays_unsizable():
+    d = _exotic()
+    ref = TypeRef("TOptional", "D", "", (TypeRef("int32"),))                                     # only seen as a TArray element
+    assert d.observed_size_of(ref) is None and d.type_of(ref) is None
+    with pytest.raises(ChainError, match="unknown element size"):
+        element_size(d, ref)
+    with pytest.raises(ChainError):
+        chain(d, "AOwner.OptItems[1]")
+    with pytest.raises(ChainError, match="unknown element size"):
+        chain(d, "AOwner.OptItems[1].Value")
+    # the name-keyed size is no substitute: TOptional<float> (8) does not size TOptional<int32>
+    assert d.observed_size("TOptional") is None
+
+
+def test_optional_alignment_is_the_alignment_of_its_value():
+    d = _exotic()
+    assert alignment(d, d.classes.AOwner.members["OptF"].type) == 4
+    assert alignment(d, d.classes.AOwner.members["OptI64"].type) == 8
+    assert alignment(d, d.classes.AOwner.members["OptP"].type) == 8
+    assert alignment(d, TypeRef("TOptional", "D", "", (TypeRef("uint8"),))) == 1                 # never observed: still just T's
+
+
+def test_optional_cache_identity_holds_across_equal_refs():
+    d = _exotic()
+    a = TypeRef("TOptional", "D", "", (TypeRef("float"),))
+    b = TypeRef("TOptional", "D", "", (TypeRef("float"),))
+    assert a is not b and d.type_of(a) is d.type_of(b) and d.type_of(a) is not None
+
+
+def test_synthetic_check_costs_other_refs_one_set_test():
+    from dumper7_pyparser.types import SYNTHETIC_TYPES
+
+    assert SYNTHETIC_TYPES == {"TPair", "TOptional", "FDelegateProperty_", "TFieldPath"}
+    d = _exotic()
+    assert d.type_of(TypeRef("AFoo", "C")) is d.classes.AFoo and d.type_of(TypeRef("float")) is None
+
+
+def test_dump_without_optionals_serves_none():
+    d = _exotic(optionals=False)
+    assert d.type_of(TypeRef("TOptional", "D", "", (TypeRef("float"),))) is None
+
+
+# -- raw segments after an undefined, non-pointer member ------------------------------------------------
+
+
+def test_raw_segment_after_a_member_of_an_undefined_type():
+    d = _exotic()
+    c = chain(d, "AOwner.Opaque.@0x04:float")
+    assert c.offsets == [0x200 + 4] and c.hops[-1].label == "@0x04:float" and c.hops[-1].member.owner == "AOwner"
+    assert c.hops[-1].member.size == 4 and c.result_type == TypeRef("float")
+    assert chain(d, "AOwner.Opaque.@0x2C:int32").offsets == [0x200 + 0x2C]                      # ends exactly at the member's size
+    assert chain(d, "AOwner.Opaque.@0x2F:uint8").offsets == [0x200 + 0x2F]
+    assert chain(d, "AOwner.Opaque.@0x00:int64").offsets == [0x200]
+
+
+@pytest.mark.parametrize("path", [
+    "AOwner.Opaque.@0x30:uint8", "AOwner.Opaque.@0x2D:int32", "AOwner.Opaque.@0x29:int64", "AOwner.Opaque.@0x100:int32",
+])
+def test_raw_segment_after_an_undefined_member_is_bounded_by_its_size(path):
+    with pytest.raises(ChainError, match=r"0x30 bytes"):
+        chain(_exotic(), path)
+
+
+def test_raw_segment_after_an_element_of_a_fixed_array_is_bounded_per_element():
+    d = _exotic()
+    c = chain(d, "AOwner.OpaqueArr[1].@0x0C:int32")
+    assert c.offsets == [0x240 + 0x10 + 0x0C]
+    with pytest.raises(ChainError, match=r"0x10 bytes"):
+        chain(d, "AOwner.OpaqueArr[1].@0x0D:int32")
+    first = chain(d, "AOwner.OpaqueArr.@0x0C:int32")                                             # no index: element 0, like a defined struct
+    assert first.offsets == [0x240 + 0x0C]
+    with pytest.raises(ChainError, match=r"0x10 bytes"):
+        chain(d, "AOwner.OpaqueArr.@0x0D:int32")
+    with pytest.raises(ChainError, match=r"0x10 bytes"):
+        chain(d, "AOwner.OpaqueArr.@0x1C:int32")                                                 # the old whole-array bound
+
+
+def test_raw_segment_after_an_undefined_tarray_element():
+    d = _exotic()
+    # the element size of FOptionalProperty_ is unobserved per element, but the member's plain size is: 0x30
+    c = chain(d, "AOwner.OpaqueItems[1].@0x04:float")
+    assert c.offsets[0] == 0x270 and c.offsets[-1] == 0x30 + 4
+
+
+@pytest.mark.parametrize("path", [
+    "AOwner.Tag.@0x00:int32",                 # FName
+    "AOwner.Weak.@0x00:int32",                # a handle member: still today's error
+    "AOwner.Soft.@0x00:int32",
+    "AOwner.Items.@0x00:int32",               # a container wants an index
+    "AOwner.SoftMap.@0x00:int32",
+])
+def test_raw_segment_is_refused_after_types_that_have_their_own_meaning(path):
+    with pytest.raises(ChainError):
+        chain(_exotic(), path)
+
+
+def test_raw_segment_after_an_undefined_member_keeps_the_struct_path_untouched():
+    d = _exotic()
+    assert chain(d, "AOwner.@0x1C:int32").offsets == [0x1C]
+    assert chain(d, "AOwner.ClassRef.@0x30:uint64").offsets == [0x90, 0x30]
+    with pytest.raises(ChainError, match="UClass is 0x40 bytes"):
+        chain(d, "AOwner.ClassRef.@0x3D:int32")
+
+
+def test_raw_segment_after_a_synthetic_struct_uses_the_struct_bounds():
+    d = _exotic()
+    assert chain(d, "AOwner.Single.@0x0C:int32").offsets == [0x320 + 0x0C]
+    with pytest.raises(ChainError, match="FDelegateProperty_ is 0x10 bytes"):
+        chain(d, "AOwner.Single.@0x0D:int32")
+
+
+# -- 1-byte-character strings ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["FString", "FUtf8StrProperty_", "FAnsiStrProperty_"])
+def test_string_headers_are_16_bytes_aligned_to_8(name):
+    d = _model_dump()
+    assert element_size(d, TypeRef(name)) == 16 and alignment(d, TypeRef(name)) == 8
+
+
+def test_tmap_of_an_ansi_string_lays_out_and_strings_are_no_raw_types():
+    key, value = TypeRef("FAnsiStrProperty_"), TypeRef("FName")
+    d2 = _model_dump(FA=[("N", value, 0, 8)])
+    assert set_element_layout(d2, TypeRef.pair(key, value)) == (24, 8, 32)
+    pair = pair_struct(d2, key, value)
+    assert (pair.size, pair.members.Value.offset) == (24, 16)
+    assert "FAnsiStrProperty_" not in RAW_TYPES and "FUtf8StrProperty_" not in RAW_TYPES and "FString" not in RAW_TYPES
+    with pytest.raises(ChainError):
+        raw_segment(0, "FAnsiStrProperty_")
+    assert raw_parts("@0x00:FAnsiStrProperty_") is None
+    holder = _model_dump(_classes=("AH",), AH=[("S", TypeRef("FAnsiStrProperty_"), 0, 16)])
+    with pytest.raises(ChainError, match="not a class or struct"):
+        chain(holder, "AH.S.@0x00:int32")
+
+
+# -- review follow-ups -----------------------------------------------------------------------------------
+
+
+def test_optional_of_bool_and_of_an_optional():
+    boolean = TypeRef("bool")
+    inner = _tmpl("TOptional", boolean)
+    outer = _tmpl("TOptional", inner)
+    d = _model_dump(_classes=("AH",), AH=[("A", inner, 0, 2), ("B", outer, 8, 3)])
+    s = d.type_of(inner)
+    assert s.size == 2 and [(m.name, m.offset, m.size) for m in s.members.values()] == [("Value", 0, 1), ("bIsSet", 1, 1)]
+    o = d.type_of(outer)
+    assert o.size == 3 and [(m.name, m.offset, m.size) for m in o.members.values()] == [("Value", 0, 2), ("bIsSet", 2, 1)]
+    assert o.members["Value"].type == inner
+    c = chain(d, "AH.B.Value.bIsSet")
+    assert c.offsets == [8 + 1] and c.result_type == boolean
+    assert alignment(d, outer) == 1
+
+
+def test_cast_then_a_handle_later_in_the_same_chain():
+    d = _exotic()
+    c = chain(d, "AOwner.Slots[1](ABar).Buddy.Health", handles=True)
+    assert c.offsets == [0x108 + 8, 0x28, 0x20] and c.handles == (1,)
+    assert c.hops[0].cast is d.classes.ABar and c.hops[0].via is None and c.hops[1].via == "weak"
+    both = chain(d, "AOwner.Weak(ABar).Buddy(ABar).Armor", handles=True)
+    assert both.offsets == [0x20, 0x28, 0x40] and both.handles == (0, 1)
+    assert both.hops[0].cast is d.classes.ABar and both.hops[1].cast is d.classes.ABar
+
+
+def test_handle_element_behind_a_set_or_map_slot_with_a_cast():
+    d = _exotic()
+    s = chain(d, "AOwner.Sets[1](ABar).Armor", handles=True)
+    assert s.handles == (1,) and s.hops[1].cast is d.classes.ABar and s.hops[1].via == "weak" and s.offsets[-1] == 0x40
+    m = chain(d, "AOwner.WeakMap[1].Value(ABar).Armor", handles=True)
+    assert m.handles == (1,) and m.hops[2].cast is d.classes.ABar and m.hops[2].via == "weak" and m.offsets[-1] == 0x40
+    assert chain(d, "AOwner.SoftMap[0].Value(ABar).Armor", handles=True).hops[2].via == "soft"
+
+
+def test_hops_differing_only_in_via_are_not_equal():
+    from dumper7_pyparser.chains import Hop
+
+    t = _tmpl("TWeakObjectPtr", _ptr("AFoo"))
+    plain, weak, soft = Hop("W", 8, t, True), Hop("W", 8, t, True, via="weak"), Hop("W", 8, t, True, via="soft")
+    assert plain != weak != soft and plain != soft
+    assert weak == Hop("W", 8, t, True, via="weak") and hash(weak) == hash(Hop("W", 8, t, True, via="weak"))
+    assert len({plain, weak, soft}) == 3

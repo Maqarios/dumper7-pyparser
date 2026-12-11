@@ -283,6 +283,52 @@ def test_observed_tables_are_built_in_one_shared_pass_and_cached():
     assert len(_CountingNamespace.calls) == before
 
 
+def _opt(inner: TypeRef) -> TypeRef:
+    return TypeRef("TOptional", "D", "", (inner,))
+
+
+def test_observed_size_of_optionals_is_keyed_by_the_full_type():
+    f, i64, ptr = TypeRef("float"), TypeRef("int64"), TypeRef("AFoo", "C", "*")
+    d = _dump_of(_st("UA", [
+        _m("a", "UA", 0, 8, _opt(f)), _m("b", "UA", 8, 16, _opt(i64)), _m("c", "UA", 24, 8, _opt(ptr)),
+        _m("d", "UA", 32, 4, TypeRef("int32")),
+    ]))
+    assert (d.observed_size_of(_opt(f)), d.observed_size_of(_opt(i64)), d.observed_size_of(_opt(ptr))) == (8, 16, 8)
+    assert d.observed_size_of(_opt(TypeRef("int32"))) is None          # TOptional<int32> was never a member
+    assert d.observed_size("TOptional") is None                        # the name-keyed table mixes every T
+    assert d.observed_size_of(TypeRef("int32")) == 4                   # any other type: the name-keyed size
+    assert d.observed_size_of(TypeRef("FNone")) is None
+
+
+def test_observed_size_of_an_optional_refuses_members_that_disagree_or_are_not_plain():
+    f = TypeRef("float")
+    d = _dump_of(_st("UA", [
+        _m("a", "UA", 0, 8, _opt(f)), _m("b", "UA", 8, 12, _opt(f)),                       # same type, two sizes
+        _m("arr", "UA", 24, 16, _opt(TypeRef("int8")), array_dim=2),                       # fixed array: not plain
+        _m("ptr", "UA", 40, 8, TypeRef("TOptional", "D", "*", (TypeRef("int16"),))),       # pointer: not plain
+        _m("bit", "UA", 48, 1, _opt(TypeRef("int64")), bit_offset=1),
+    ]))
+    assert d.observed_size_of(_opt(f)) is None
+    for t in ("int8", "int16", "int64"):
+        assert d.observed_size_of(_opt(TypeRef(t))) is None
+
+
+def test_only_optionals_enter_the_optional_table():
+    d = _dump_of(_st("UA", [_m("a", "UA", 0, 8, _opt(TypeRef("float"))), _m("b", "UA", 8, 16, TypeRef("TArray", "C", "", (TypeRef("float"),)))]))
+    d.observed_size("float")
+    assert set(d._observed_optionals) == {_opt(TypeRef("float"))}
+    d2 = _dump_of(_st("UA", [_m("b", "UA", 8, 16, TypeRef("TArray", "C", "", (TypeRef("float"),)))]))
+    d2.observed_size("float")
+    assert d2._observed_optionals == {}
+
+
+def test_observed_size_of_builds_the_shared_tables_once():
+    d = _dump_of(_st("UA", [_m("a", "UA", 0, 8, _opt(TypeRef("float")))]))
+    assert d._observed_sizes is None
+    assert d.observed_size_of(_opt(TypeRef("float"))) == 8
+    assert d._observed_sizes is not None
+
+
 def test_package_version_matches_pyproject():
     import re
     from pathlib import Path

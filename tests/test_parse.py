@@ -1,6 +1,7 @@
 import pytest
 
 from dumper7_pyparser import Dump, DumpFormatError, TypeKind, TypeRef
+from dumper7_pyparser.types import HANDLE_FAMILIES, PLAIN_DEREF_FAMILIES
 from dumper7_pyparser._parse import parse_enums, parse_functions, parse_offsets, parse_structs
 
 
@@ -33,6 +34,41 @@ def test_is_pair_table():
     assert TypeRef("TPair", TypeKind.CLASS, "", (k, v)).is_pair
     assert not TypeRef("TMap", TypeKind.CLASS, "", (k, v)).is_pair
     assert not TypeRef("FVector", TypeKind.STRUCT).is_pair
+
+
+@pytest.mark.parametrize("name, family", [
+    ("TArray", "array"), ("TSet", "set"), ("TMap", "map"), ("TPair", "pair"), ("TSubclassOf", "class_ref"),
+    ("TScriptInterface", "interface"), ("TWeakObjectPtr", "weak"), ("TSoftObjectPtr", "soft"),
+    ("TSoftClassPtr", "soft_class"), ("TLazyObjectPtr", "lazy"), ("TOptional", "optional"),
+    ("FOptionalProperty_", "optional_untyped"), ("TFieldPath", "field_path"), ("FDelegateProperty_", "delegate"),
+    ("FMulticastInlineDelegateProperty_", "multicast_delegate"), ("FMulticastSparseDelegateProperty_", "sparse_delegate"),
+    ("FName", "name"), ("FString", "string"), ("FUtf8StrProperty_", "utf8_string"), ("FAnsiStrProperty_", "ansi_string"),
+    ("FText", "text"), ("float", ""), ("AActor", ""), ("FVector", ""), ("", ""),
+])
+def test_family_names_what_a_type_name_means(name, family):
+    assert TypeRef(name).family == family
+
+
+def test_family_ignores_kind_pointer_ness_and_arguments():
+    arg = TypeRef("AActor", "C", "*")
+    for kind in ("C", "D", "S"):
+        assert TypeRef("TWeakObjectPtr", kind, "", (arg,)).family == "weak"
+    assert TypeRef("TWeakObjectPtr", "D", "*").family == "weak"        # a name test: check is_pointer separately
+    assert TypeRef("TSubclassOf", "C", "", (arg,)).family == "class_ref"
+
+
+def test_family_is_not_stored_and_costs_no_field():
+    assert "family" not in TypeRef.__slots__
+    assert "family" not in TypeRef("TArray").to_raw()
+    assert isinstance(TypeRef.family, property)
+
+
+def test_family_groups():
+    assert HANDLE_FAMILIES == {"weak", "soft", "soft_class", "lazy"}
+    assert PLAIN_DEREF_FAMILIES == {"class_ref", "interface"}
+    assert not HANDLE_FAMILIES & PLAIN_DEREF_FAMILIES
+    import dumper7_pyparser
+    assert dumper7_pyparser.HANDLE_FAMILIES is HANDLE_FAMILIES and dumper7_pyparser.PLAIN_DEREF_FAMILIES is PLAIN_DEREF_FAMILIES
 
 
 def test_typeref_pair_builds_the_tmap_slot_type():
