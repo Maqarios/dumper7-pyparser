@@ -28,7 +28,10 @@ an address; such a hop exists only when :func:`chain` is called with ``handles=T
 ``offsets`` alone never reads handle bytes as an address.
 
 A last path element ``@0x04:float`` names a raw type at a byte offset in a struct the dump
-gives no members for (see :func:`chain`).
+gives no members for (see :func:`chain`). ``@0x7A0:ptr`` names an unreflected pointer, which a path may continue
+through: ``@0x7A0:ptr(UFoo)`` casts the pointee to the class ``UFoo`` (its members follow), a bare ``@0x7A0:ptr`` leads
+into untyped memory where only raw segments follow. Its hop has ``deref`` true and ``Hop.raw == "ptr"``; with a cast
+``Hop.cast`` is the class, without one the type is ``void*``.
 
 Index steps cover fixed C arrays, ``TArray`` and the sparse containers ``TSet``/``TMap``
 (``Map[3].Value``; see :func:`chain`); their strides need type alignments, which the
@@ -48,9 +51,9 @@ from .types import HANDLE_FAMILIES, PLAIN_DEREF_FAMILIES, SYNTHETIC_TYPES, TypeK
 if TYPE_CHECKING:
     from .dump import Dump
 
-__all__ = ["HANDLE_FAMILIES", "PLAIN_DEREF_FAMILIES", "RAW_TYPES", "SIMD_ALIGNED", "SPARSE_CONTAINERS", "Chain", "ChainError", "Hop",
-           "PairLayout", "alignment", "chain", "element_size", "find_paths", "pair_layout", "pair_struct", "parse_path", "raw_parts", "raw_segment",
-           "set_element_layout"]
+__all__ = ["HANDLE_FAMILIES", "PLAIN_DEREF_FAMILIES", "RAW_POINTER", "RAW_TYPES", "SIMD_ALIGNED", "SPARSE_CONTAINERS", "Chain", "ChainError",
+           "Hop", "PairLayout", "alignment", "chain", "element_size", "find_paths", "pair_layout", "pair_struct", "parse_path", "raw_cast",
+           "raw_parts", "raw_segment", "set_element_layout"]
 
 
 class ChainError(LookupError):
@@ -89,11 +92,18 @@ GLOBAL_TYPES: dict[str, TypeRef] = {
 
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*"
 _TOKEN_RE = re.compile(rf"({_NAME})(?:\[(\d+)\])?(?:\(({_NAME})\))?")
-_RAW_RE = re.compile(r"@(0[xX][0-9A-Fa-f]{1,8}|[0-9]{1,10}):([A-Za-z0-9_]+)")
+_RAW_RE = re.compile(rf"@(0[xX][0-9A-Fa-f]{{1,8}}|[0-9]{{1,10}}):([A-Za-z0-9_]+)(?:\(({_NAME})\))?")
 
 # The readings a raw offset segment (``@0x04:float``) can name: the dump's own primitive names, case-sensitive.
 RAW_TYPES: tuple[str, ...] = ("bool", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64",
                               "float", "double")
+
+# The raw reading that is a pointer, ``@0x7A0:ptr``: not a member of RAW_TYPES (it has no primitive size, and a path may
+# continue through it, with an optional class cast, ``@0x7A0:ptr(UFoo)``).
+RAW_POINTER = "ptr"
+
+# Owner of a raw hop in memory no struct describes (behind an uncast raw pointer).
+_UNTYPED_OWNER = "<untyped memory>"
 
 
 # -- data ----------------------------------------------------------------------------
@@ -111,8 +121,15 @@ class Hop:
     index: int | None = None
     stride: int | None = None
     note: str = ""
-    cast: Struct | None = None      # the pointer was re-typed to this subclass (a plain pointer's ``type`` already says so)
+    cast: Struct | None = None      # the pointer was re-typed to this subclass (a plain pointer's ``type`` already says so).
+                                    # On a raw pointer hop it is no re-typing of a declared type: there is none, the target is any
+                                    # class of the dump and nothing checked it; a runtime guard must verify the object is of that class.
     via: str | None = None          # None: ``deref`` reads an address. "weak" / "soft" / "soft_class" / "lazy": it reads a handle
+    raw: str | None = None          # a raw segment's reading: the scalar type name, or "ptr" for a raw pointer; None for a member hop.
+                                    # Set on the raw hop itself only: hops after a raw pointer are ordinary, so scan every hop
+                                    # (or use ``Chain.through_raw_pointer``), not the last one. On a cast raw pointer ``type``
+                                    # and ``cast`` are authoritative: ``member.type`` stays ``void*`` and ``member.owner`` is
+                                    # "<untyped memory>" behind an uncast pointer (not a struct name).
 
     def describe(self) -> str:
         text = f"+0x{self.offset:X}".ljust(8) + f" {self.label} : {self.type}"
@@ -142,6 +159,12 @@ class Chain:
     @property
     def result_is_pointer(self) -> bool:
         return self.hops[-1].deref
+
+    @property
+    def through_raw_pointer(self) -> bool:
+        """True when a hop other than the last is a raw pointer (``Hop.raw == "ptr"``): the value is read through a
+        pointer the dump does not reflect and nothing verifies. A path that merely ends on one is false."""
+        return any(hop.raw == RAW_POINTER for hop in self.hops[:-1])
 
     @property
     def offsets(self) -> list[int]:
@@ -191,32 +214,53 @@ class Chain:
 # -- parsing ---------------------------------------------------------------------------
 
 
-def raw_segment(offset: int, type: str) -> str:
+def raw_segment(offset: int, type: str, cast: str | None = None) -> str:
     """The canonical raw offset segment, ``@0x{offset:02X}:{type}``: ``raw_segment(4, "float")`` is ``"@0x04:float"``.
 
     Put it last in a path (``Opaque[0].Value.@0x04:float``) to name ``type`` at ``offset`` bytes into a struct or
-    class the dump gives no members for (see :func:`chain`).
+    class the dump gives no members for (see :func:`chain`). ``type`` ``"ptr"`` (:data:`RAW_POINTER`) names a
+    pointer, which a path may continue through; only it takes a ``cast``, a class name:
+    ``raw_segment(0x7A0, "ptr", "UFoo")`` is ``"@0x7A0:ptr(UFoo)"``.
     """
-    if type not in RAW_TYPES:
-        raise ChainError(f"bad raw type {type!r} (expected one of {', '.join(RAW_TYPES)})")
+    if type not in RAW_TYPES and type != RAW_POINTER:
+        raise ChainError(f"bad raw type {type!r} (expected one of {', '.join(RAW_TYPES)}, {RAW_POINTER})")
     if not 0 <= offset <= 0xFFFFFFFF:
         raise ChainError(f"bad raw offset {offset}: expected 0 to 0xFFFFFFFF")
-    return f"@0x{offset:02X}:{type}"
+    if cast is None:
+        return f"@0x{offset:02X}:{type}"
+    if type != RAW_POINTER:
+        raise ChainError(f"a raw {type} segment takes no cast: only {RAW_POINTER} does ({raw_segment(offset, RAW_POINTER, 'UClass')})")
+    if re.fullmatch(_NAME, cast) is None:
+        raise ChainError(f"bad cast {cast!r} for a raw pointer: not a valid class name (identifiers joined by '::')")
+    return f"@0x{offset:02X}:{type}({cast})"
 
 
 def raw_parts(token: str) -> tuple[int, str] | None:
     """``(offset, type)`` of a raw segment such as ``@0x04:float`` (hex or decimal offset), else ``None``.
 
     ``None`` for anything :func:`parse_path` would not take as a raw segment: a normal name, a type outside
-    :data:`RAW_TYPES`, an offset over 32 bits.
+    :data:`RAW_TYPES` and not ``ptr``, an offset over 32 bits, a cast on anything but ``ptr``. A pointer token,
+    ``@0x7A0:ptr`` or ``@0x7A0:ptr(UFoo)``, gives ``(0x7A0, "ptr")``; :func:`raw_cast` gives its cast.
     """
     m = _RAW_RE.fullmatch(token)
-    if m is None or m.group(2) not in RAW_TYPES:
+    if m is None or (m.group(2) not in RAW_TYPES and m.group(2) != RAW_POINTER):
+        return None
+    if m.group(3) is not None and m.group(2) != RAW_POINTER:
         return None
     offset = int(m.group(1), 0 if m.group(1)[:2] in ("0x", "0X") else 10)
     if offset > 0xFFFFFFFF:
         return None
     return offset, m.group(2)
+
+
+def raw_cast(token: str) -> str | None:
+    """The class name of a raw pointer token, ``raw_cast("@0x7A0:ptr(UFoo)") == "UFoo"``; ``None`` for no cast or
+    anything that is not a raw pointer segment."""
+    parts = raw_parts(token)
+    if parts is None or parts[1] != RAW_POINTER:
+        return None
+    m = _RAW_RE.fullmatch(token)
+    return m.group(3) if m is not None else None
 
 
 def parse_path(path: str) -> list[tuple[str, int | None, str | None]]:
@@ -227,19 +271,21 @@ def parse_path(path: str) -> list[tuple[str, int | None, str | None]]:
     re-types the pointer the element holds as its subclass ``D`` (see :func:`chain`).
 
     A raw offset segment, ``@0x04:float``, comes back as ``(canonical, None, None)`` with the
-    canonical text of :func:`raw_segment`; it takes no index and no cast.
+    canonical text of :func:`raw_segment`; it takes no index and no cast. A raw pointer,
+    ``@0x7A0:ptr(UFoo)``, comes back like a member with a cast: ``("@0x7A0:ptr", None, "UFoo")``.
     """
     pieces = path.strip().split(".")
     tokens: list[tuple[str, int | None, str | None]] = []
     for piece in pieces:
         raw = raw_parts(piece)
         if raw is not None:
-            tokens.append((raw_segment(*raw), None, None))
+            tokens.append((raw_segment(*raw), None, raw_cast(piece)))
             continue
         m = _TOKEN_RE.fullmatch(piece)
         if not m and piece.startswith("@"):
             raise ChainError(f"bad path element {piece!r} in {path!r}: a raw segment is @<offset>:<type> with the offset hex "
-                             f"(0x4) or decimal, at most 32 bits, and the type one of RAW_TYPES ({', '.join(RAW_TYPES)})")
+                             f"(0x4) or decimal, at most 32 bits, and the type one of RAW_TYPES ({', '.join(RAW_TYPES)}) "
+                             f"or {RAW_POINTER}; only {RAW_POINTER} takes a cast, @<offset>:{RAW_POINTER}(Class)")
         if not m:
             raise ChainError(f"bad path element {piece!r} in {path!r} (expected Name, Name[index], Name(Cast) or @offset:type)")
         tokens.append((m.group(1), int(m.group(2)) if m.group(2) is not None else None, m.group(3)))
@@ -539,6 +585,52 @@ def _opaque_bound(dump: Dump, last: Hop, cur_type: TypeRef) -> int | None:
     return member.element_size                                   # element 0 of an unindexed fixed array, like a defined struct
 
 
+def _raw_hop(dump: Dump, path: str, name: str, raw: tuple[int, str], cast: str | None, *, last: bool, hops: list[Hop],
+             cursor: Struct | None, cur_type: TypeRef | None, native: bool, at: str, pointer_size: int) -> tuple[Hop, str]:
+    """The hop of the raw segment ``name`` (``raw`` is its :func:`raw_parts`), and the new ``at`` text.
+
+    A scalar segment must be ``last`` in the path. Its bytes are bounded by the opaque member behind ``hops[-1]``, else
+    by the current struct; behind an uncast raw pointer (``native``) by nothing. A ``ptr`` hop has ``deref`` true: with
+    ``cast`` it is cast to that class (``Hop.cast``), without one it leads into untyped memory.
+    """
+    offset, raw_type = raw
+    is_ptr = raw_type == RAW_POINTER
+    if not is_ptr and not last:
+        raise ChainError(f"bad path {path!r}: the raw segment {name} must be the last element")
+    size = pointer_size if is_ptr else PRIMITIVE_SIZES[raw_type]
+    if native:
+        owner = _UNTYPED_OWNER
+    else:
+        bound = _opaque_bound(dump, hops[-1], cur_type) if cursor is None and hops and cur_type is not None else None
+        if bound is not None:
+            if offset + size > bound:
+                raise ChainError(f"{at}.{name} reaches byte 0x{offset + size:X} but {at} ({cur_type}) is 0x{bound:X} bytes")
+            member = hops[-1].member
+            owner = member.owner if member is not None else str(cur_type)
+        else:
+            struct = _require_cursor(cursor, cur_type, at)
+            if offset + size > struct.size:
+                raise ChainError(f"{at}.{name} reaches byte 0x{offset + size:X} but {struct.name} is 0x{struct.size:X} bytes")
+            owner = struct.name
+    if not is_ptr:
+        ref = TypeRef(raw_type)
+        return Hop(name, offset, ref, False, Member(name, owner, ref, offset, size), raw=raw_type), at
+    ptr_ref = TypeRef("void", TypeKind.DEFAULT, "*")
+    member = Member(name, owner, ptr_ref, offset, size)
+    at = f"{at}.{name}"
+    if cast is None:
+        return Hop(name, offset, ptr_ref, True, member, note="deref into untyped memory", raw=RAW_POINTER), at
+    target = dump.find_struct(cast)
+    if target is None:
+        raise ChainError(f"cannot cast {at} to {cast!r}: not defined in the dump")
+    if not target.is_class:
+        raise ChainError(f"cannot cast {at} to {target.name}: it is a struct, and only a class can be the target of a raw "
+                         f"pointer (what it points at cannot be verified at run time)")
+    hop = Hop(name, offset, TypeRef(target.name, target.kind, "*"), True, member, cast=target,
+              note=f"deref as {target.name} (raw pointer)", raw=RAW_POINTER)
+    return hop, f"{at}({target.name})"
+
+
 def chain(dump: Dump, path: str, *, pointer_size: int = 8, handles: bool = False) -> Chain:
     """Describe the hops needed to reach ``path``, e.g. ``"GWorld.Levels[0].Actors"``.
 
@@ -582,6 +674,12 @@ def chain(dump: Dump, path: str, *, pointer_size: int = 8, handles: bool = False
     accepted after a plain member whose type has no definition and no synthetic struct
     (``FOptionalProperty_``, ``FText``, ...; not a primitive, enum, name, string, container or handle
     pointer), bounded by that member's size (one element's size for a fixed array, indexed or not).
+
+    A raw pointer ``@0x7A0:ptr`` (``pointer_size`` bytes at the offset, bounded like a scalar raw segment) may be last or
+    be continued; every raw hop has ``Hop.raw`` set. ``@0x7A0:ptr(UFoo)`` casts the pointee to the class ``UFoo`` (a
+    class the dump defines, a struct is refused), then the path goes on in ``UFoo``'s members or raw segments bounded
+    by ``UFoo.size``. A bare ``@0x7A0:ptr`` leads into untyped memory: only raw segments (scalars, or another
+    ``ptr``) may follow, with no size bound beyond the 32-bit offset cap; a member or index there is a ``ChainError``.
     """
     tokens = parse_path(path)
     if tokens[0][0].startswith("@"):
@@ -592,35 +690,24 @@ def chain(dump: Dump, path: str, *, pointer_size: int = 8, handles: bool = False
     pieces: list[str] = [root_name]
     at = root_name
     typed_here = False                    # the cursor was chosen by _pointee, not read off cur_type
-
+    native = False                        # the cursor is untyped memory behind an uncast raw pointer: only raw segments follow
     for position, (name, index, cast) in enumerate(rest):
         raw = raw_parts(name)
-        if raw is not None and position != len(rest) - 1:
-            raise ChainError(f"bad path {path!r}: the raw segment {name} must be the last element")
-        bound = _opaque_bound(dump, hops[-1], cur_type) if raw is not None and cursor is None and hops and cur_type is not None else None
-        if raw is not None and bound is not None:
-            offset, raw_type = raw
-            size = PRIMITIVE_SIZES[raw_type]
-            last = hops[-1]
-            if offset + size > bound:
-                raise ChainError(f"{at}.{name} reaches byte 0x{offset + size:X} but {at} ({cur_type}) is 0x{bound:X} bytes")
-            ref = TypeRef(raw_type)
-            owner = last.member.owner if last.member is not None else str(cur_type)
-            member = Member(name, owner, ref, offset, size)
-            hops.append(Hop(name, offset, ref, False, member))
-            pieces.append(name)
-            break
-        struct = _require_cursor(cursor, cur_type, at)
         if raw is not None:
-            offset, raw_type = raw
-            size = PRIMITIVE_SIZES[raw_type]
-            if offset + size > struct.size:
-                raise ChainError(f"{at}.{name} reaches byte 0x{offset + size:X} but {struct.name} is 0x{struct.size:X} bytes")
-            ref = TypeRef(raw_type)
-            member = Member(name, struct.name, ref, offset, size)
-            hops.append(Hop(name, offset, ref, False, member))
-            pieces.append(name)
-            break
+            hop, at = _raw_hop(dump, path, name, raw, cast, last=position == len(rest) - 1, hops=hops, cursor=cursor,
+                               cur_type=cur_type, native=native, at=at, pointer_size=pointer_size)
+            hops.append(hop)
+            if hop.raw != RAW_POINTER:
+                pieces.append(name)
+                break
+            target = hop.cast
+            pieces.append(f"{name}({target.name})" if target is not None else name)
+            cursor, cur_type, native, typed_here = target, hop.type if target is not None else None, target is None, False
+            continue
+        if native:
+            raise ChainError(f"{at} points into untyped memory, so {name!r} cannot follow: continue with a raw segment "
+                             f"@offset:type, or cast the pointer so the dump's members apply ({pieces[-1]}(UClass))")
+        struct = _require_cursor(cursor, cur_type, at)
         found = struct.find_member(name)
         if found is None:
             searched = [struct.name] + [a.name for a in struct.ancestors()]

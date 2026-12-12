@@ -8,7 +8,7 @@ from typing import Any
 
 from . import _io, _parse
 from ._namespace import EMPTY, Namespace
-from .models import EnumDef, FileInfo, Function, Member, Struct
+from .models import EnumDef, FileInfo, Function, Gap, GapKind, Member, Struct
 from .types import SYNTHETIC_TYPES, TypeKind, TypeRef
 
 _KINDS = ("classes", "structs", "enums", "functions", "offsets")
@@ -24,8 +24,8 @@ class Dump:
     ``dump.offsets.OFFSET_GWORLD``          -> ``int``
     """
 
-    __slots__ = ("_families", "_observed_alignments", "_observed_optionals", "_observed_sizes", "_pairs", "_subclasses", "_synthetics",
-                 "classes", "enums", "functions", "info", "offsets", "source", "structs")
+    __slots__ = ("_families", "_gap_claims", "_gaps", "_observed_alignments", "_observed_optionals", "_observed_sizes", "_pairs",
+                 "_subclasses", "_synthetics", "classes", "enums", "functions", "info", "offsets", "source", "structs")
 
     def __init__(
         self,
@@ -57,6 +57,8 @@ class Dump:
         self._pairs: dict[tuple[TypeRef, TypeRef, int], Struct] = {}
         self._subclasses: dict[Struct, tuple[Struct, ...]] | None = None
         self._families: dict[Struct, tuple[Struct, ...]] = {}
+        self._gaps: dict[tuple[Struct, int], tuple[Gap, ...]] = {}
+        self._gap_claims: dict[Struct, int] | None = None
         for ns in (self.classes, self.structs):
             for struct in ns.values():
                 struct._dump = self
@@ -297,6 +299,150 @@ class Dump:
         result = tuple(out)
         fams[struct] = result
         return result
+
+    def gaps(self, struct: Struct, pointer_size: int = 8) -> tuple[Gap, ...]:
+        """The byte ranges of ``[0, struct.size)`` that no reflected member covers, sorted by ``start``.
+
+        *Levels*: the struct and the ancestors the dump defines, root first. Level ``i`` owns
+        ``[b(i-1), b(i))``, ``b(i)`` being its ``size`` clamped so boundaries never decrease and never
+        pass ``struct.size``, which ends the last level. *Coverage* is the union of every level's own
+        members (a bitfield covers its byte, a size-0 member nothing; a parent member shadowed by a
+        child's same-named one still counts). A gap is a maximal uncovered run inside one level's range;
+        ``owner`` is that level's name.
+
+        ``kind``: ``"header"`` for the gaps of a root level of a class that has no own members; a name in
+        ``struct.parents`` the dump does not define (``ancestors()`` skips it) turns the gap bytes of the
+        nearest defined level below it that precede that level's first own member (all its range if it
+        has none) into ``"missing_parent"`` with that name as ``owner`` (with several consecutive missing
+        names, the one nearest to the level; it takes precedence over ``"header"``); else ``"tail"`` for a gap ending at
+        its level's upper boundary and ``"hole"`` for the rest. ``padding`` is true when rounding ``start``
+        up to the alignment of what begins at ``end`` (a member starting there, the largest alignment of
+        them, 1 for a bitfield; else the owning level's struct alignment) reaches ``end``; where
+        ``chains.alignment`` raises, the largest power of two dividing ``end``, at most 8, stands in. Header
+        and missing-parent gaps are never padding. ``soft``, on every gap, is how many of its trailing bytes
+        some descendant in the dump covers with an own member: with ``claimed_from = struct.size - claim``
+        (``claim``: the most trailing bytes any descendant's lowest non-empty own member reaches below
+        ``struct.size``, 0 if none), ``soft = max(0, end - max(start, claimed_from))`` (exact for the dump's
+        classes). Built on first use and cached per ``(struct, pointer_size)``; the first call builds one
+        lazy dump-wide ``claim`` index.
+        """
+        key = (struct, pointer_size)
+        cached = self._gaps.get(key)
+        if cached is None:
+            cached = self._compute_gaps(struct, pointer_size)
+            self._gaps[key] = cached
+        return cached
+
+    def _gap_claim_index(self) -> dict[Struct, int]:
+        """Ancestor -> most trailing bytes (``size - lowest own member offset``) a descendant claims.
+
+        A size-0 member covers nothing, so it is not a descendant's lowest member (a bitfield covers its byte).
+        """
+        index = self._gap_claims
+        if index is None:
+            index = {}
+            for ns in (self.classes, self.structs):
+                for s in ns.values():
+                    offsets = [m.offset for m in s.own_members.values() if m.size > 0 or m.bit_offset is not None]
+                    if not offsets:
+                        continue
+                    low = min(offsets)
+                    for anc in s.ancestors():
+                        if anc is not s and anc.size > low:
+                            index[anc] = max(index.get(anc, 0), anc.size - low)
+            self._gap_claims = index
+        return index
+
+    def _compute_gaps(self, struct: Struct, pointer_size: int) -> tuple[Gap, ...]:
+        from .chains import ChainError, alignment
+
+        total = struct.size
+        # (struct, name of the nearest missing parent just above it)
+        levels: list[tuple[Struct, str | None]] = []
+        missing: str | None = None
+        seen: set[int] = {id(struct)}
+        for name in reversed(struct.parents):
+            found = self.find_struct(name)
+            if found is None:
+                missing = name
+            elif id(found) not in seen:
+                seen.add(id(found))
+                levels.append((found, missing))
+                missing = None
+        levels.append((struct, missing))
+        bounds: list[int] = []
+        prev = 0
+        for lvl, _ in levels:
+            prev = min(max(prev, lvl.size), total)
+            bounds.append(prev)
+        bounds[-1] = total
+        spans: list[tuple[int, int]] = []
+        starts: dict[int, list[Member]] = {}
+        for lvl, _ in levels:
+            for m in lvl.own_members.values():
+                starts.setdefault(m.offset, []).append(m)
+                lo, hi = max(m.offset, 0), min(m.offset + (1 if m.bit_offset is not None else m.size), total)
+                if hi > lo:
+                    spans.append((lo, hi))
+        spans.sort()
+        merged: list[list[int]] = []
+        for lo, hi in spans:
+            if merged and lo <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], hi)
+            else:
+                merged.append([lo, hi])
+
+        def align_at(gap_end: int, level: Struct) -> int:
+            def pow2() -> int:
+                return min(gap_end & -gap_end, 8)
+
+            def of(ref: TypeRef) -> int:
+                try:
+                    return alignment(self, ref, pointer_size)
+                except ChainError:
+                    return pow2()
+
+            at = starts.get(gap_end)
+            if at:
+                return max(1 if m.bit_offset is not None else of(m.type) for m in at)
+            return of(TypeRef(level.name, TypeKind.CLASS if level.is_class else TypeKind.STRUCT))
+
+        claimed_from = total - self._gap_claim_index().get(struct, 0)
+        out: list[Gap] = []
+        lo_bound = 0
+        for i, (lvl, miss) in enumerate(levels):
+            hi_bound = bounds[i]
+            if hi_bound > lo_bound:
+                first = min((m.offset for m in lvl.own_members.values()), default=hi_bound)
+                header = i == 0 and struct.is_class and not lvl.own_members and miss is None
+                pieces: list[tuple[int, int]] = []
+                cur = lo_bound
+                for a, b in merged:
+                    if b <= cur:
+                        continue
+                    if a >= hi_bound:
+                        break
+                    if a > cur:
+                        pieces.append((cur, a))
+                    cur = max(cur, b)
+                if cur < hi_bound:
+                    pieces.append((cur, hi_bound))
+                for a, b in pieces:
+                    segs: list[tuple[int, int, str, GapKind]] = []
+                    if miss is not None and a < first:
+                        cut = min(b, first)
+                        segs.append((a, cut, miss, "missing_parent"))
+                        a = cut
+                    if a < b:
+                        kind: GapKind = "header" if header else "tail" if b == hi_bound else "hole"
+                        segs.append((a, b, lvl.name, kind))
+                    for s, e, owner, kind in segs:
+                        align = align_at(e, lvl) if kind in ("hole", "tail") else 0
+                        pad = align > 0 and s + (-s) % align >= e      # rounding the start up to the alignment reaches the end
+                        soft = max(0, e - max(s, claimed_from))
+                        out.append(Gap(s, e, owner, kind, pad, soft))
+            lo_bound = hi_bound
+        return tuple(out)
 
     def _observe(self) -> tuple[dict[str, int | None], dict[str, int]]:
         """One pass over every own member: build and return the size and alignment tables together.

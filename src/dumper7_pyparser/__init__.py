@@ -15,7 +15,7 @@ Pointer-chain queries (opt-in, no memory access) live in ``dumper7_pyparser.chai
 from ._io import FILE_NAMES
 from ._namespace import Namespace
 from .dump import Dump, load_dump
-from .models import EnumDef, FileInfo, Function, Member, Param, Struct
+from .models import EnumDef, FileInfo, Function, Gap, GapKind, Member, Param, Struct
 from .types import HANDLE_FAMILIES, PLAIN_DEREF_FAMILIES, DumpFormatError, TypeKind, TypeRef, unqualified
 
 __all__ = [
@@ -27,6 +27,8 @@ __all__ = [
     "EnumDef",
     "FileInfo",
     "Function",
+    "Gap",
+    "GapKind",
     "Member",
     "Namespace",
     "Param",
@@ -37,4 +39,4 @@ __all__ = [
     "unqualified",
 ]
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
