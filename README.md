@@ -238,6 +238,8 @@ because `result_is_pointer` is true. The matching `Hop` has `deref=True` and `vi
   hop reads a handle, so the caller resolves it through GObjects instead of reading an address (`Chain.handles`,
   `Hop.via`). Without `handles=True` (the default) descending through one is a `ChainError`, so a caller that only
   knows `offsets` never reads handle bytes as a pointer.
+- Old UE4 dumps name delegate members `UDelegateProperty_` and `UMulticastDelegateProperty_`; parsing maps them to
+  `FDelegateProperty_` and `FMulticastInlineDelegateProperty_` (before UE 4.22 a multicast delegate is the inline form).
 - A `FMulticastInlineDelegateProperty_` member indexes like a `TArray<FDelegateProperty_>`
   (`Multi[0].FunctionName`); a fixed array of object pointers indexes, then dereferences (`Slots[2].Health`).
 - A raw segment is also accepted after a plain member whose type has no definition and no synthetic struct

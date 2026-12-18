@@ -240,3 +240,19 @@ def test_offsets_object_shape_and_errors():
         parse_offsets([["A", "x"]])
     with pytest.raises(DumpFormatError):
         parse_offsets([5])
+
+
+@pytest.mark.parametrize("old, new, family", [
+    ("UDelegateProperty_", "FDelegateProperty_", "delegate"),
+    ("UMulticastDelegateProperty_", "FMulticastInlineDelegateProperty_", "multicast_delegate"),
+])
+def test_old_ue4_delegate_names_parse_as_the_f_names(old, new, family):
+    ref = TypeRef.from_raw([old, "D", "", []])
+    assert ref == TypeRef(new) and ref.name == new and ref.family == family
+    inside = TypeRef.from_raw(["TArray", "C", "", [[old, "D", "", []]]])
+    assert inside.sub_types[0].name == new
+
+
+def test_other_names_are_not_aliased():
+    for name in ("UObject", "UDelegateProperty", "UMulticastDelegateProperty_X", "FMulticastSparseDelegateProperty_"):
+        assert TypeRef.from_raw([name, "C", "*", []]).name == name

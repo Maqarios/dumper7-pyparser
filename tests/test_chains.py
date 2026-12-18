@@ -1480,3 +1480,13 @@ def test_hops_differing_only_in_via_are_not_equal():
     assert plain != weak != soft and plain != soft
     assert weak == Hop("W", 8, t, True, via="weak") and hash(weak) == hash(Hop("W", 8, t, True, via="weak"))
     assert len({plain, weak, soft}) == 3
+
+
+def test_old_ue4_delegate_names_get_the_synthetic_delegate_struct():
+    single, multi = (TypeRef.from_raw([n, "D", "", []]) for n in ("UDelegateProperty_", "UMulticastDelegateProperty_"))
+    d = _model_dump(_classes=("AOwner",), AOwner=[("Single", single, 0, 16), ("Multi", multi, 0x10, 16), ("Tag", TypeRef("FName"), 0x20, 8)])
+    s = d.type_of(single)
+    assert s is not None and s.size == 16 and s.members["FunctionName"].offset == 8
+    assert d.classes.AOwner.members["Multi"].type.family == "multicast_delegate"
+    assert chain(d, "AOwner.Single.FunctionName").offsets == [8]
+    assert chain(d, "AOwner.Multi[1].FunctionName").offsets == [0x10, 16 + 8]

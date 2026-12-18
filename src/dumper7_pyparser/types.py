@@ -54,6 +54,14 @@ _FAMILIES: dict[str, str] = {
     "FText": "text",
 }
 
+# Delegate type names of old UE4 dumps (before the property classes became ``F``-prefixed), mapped to the names the
+# rest of the parser knows. Applied once, by ``TypeRef.from_raw``. Before UE 4.22 a multicast delegate is the inline
+# form (a ``TArray`` of single delegates, 0x10 bytes); the sparse form came later and has no old name.
+_OLD_TYPE_NAMES: dict[str, str] = {
+    "UDelegateProperty_": "FDelegateProperty_",
+    "UMulticastDelegateProperty_": "FMulticastInlineDelegateProperty_",
+}
+
 # Families whose first 8 bytes are a (int32 index, int32 serial) handle into GObjects, not an address: a hop through
 # one needs a resolver, so ``chains.chain`` takes it only with ``handles=True``.
 HANDLE_FAMILIES: frozenset[str] = frozenset({"weak", "soft", "soft_class", "lazy"})
@@ -130,7 +138,7 @@ class TypeRef:
     def from_raw(cls, raw: Any, *, is_reference: bool = False) -> TypeRef:
         if not isinstance(raw, list) or not raw or not isinstance(raw[0], str):
             raise DumpFormatError(f"malformed type array: {raw!r}")
-        name = raw[0]
+        name = _OLD_TYPE_NAMES.get(raw[0], raw[0])
         kind = TypeKind.from_letter(raw[1]) if len(raw) > 1 else TypeKind.DEFAULT
         extended = raw[2] if len(raw) > 2 and isinstance(raw[2], str) else ""
         subs: tuple[TypeRef, ...] = ()
