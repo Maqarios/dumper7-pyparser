@@ -19,6 +19,11 @@ _V = TypeVar("_V")
 _OWN_MEMBERS: Callable[[Struct], Namespace[Member]] = attrgetter("own_members")
 _FUNCTIONS: Callable[[Struct], Namespace[Function]] = attrgetter("functions")
 
+# The bits of the engine's ``EPropertyFlags`` that say how a property replicates (see :attr:`Member.property_flags`).
+PROPERTY_NET = 0x20
+PROPERTY_REP_SKIP = 0x8000_0000
+PROPERTY_REP_NOTIFY = 0x1_0000_0000
+
 
 @dataclass(slots=True)
 class FileInfo:
@@ -32,7 +37,12 @@ class FileInfo:
 
 @dataclass(slots=True)
 class Member:
-    """One field of a class or struct."""
+    """One field of a class or struct.
+
+    ``property_flags`` is the raw 64-bit ``EPropertyFlags`` of the property: ``None`` when the dump does not say
+    (unknown), 0 when it says there are none. It is static reflection data: it does not prove that the actor
+    replicates, who receives the value or who has authority. An inline struct's fields carry no Net flag of their own.
+    """
 
     name: str
     owner: str
@@ -41,10 +51,35 @@ class Member:
     size: int
     array_dim: int = 1
     bit_offset: int | None = None
+    property_flags: int | None = None
 
     @property
     def is_bitfield(self) -> bool:
         return self.bit_offset is not None
+
+    @property
+    def is_replicated(self) -> bool | None:
+        """Flagged ``Net`` and not ``RepSkip``; ``None`` when the flags are unknown."""
+        flags = self.property_flags
+        if flags is None:
+            return None
+        return flags & (PROPERTY_NET | PROPERTY_REP_SKIP) == PROPERTY_NET
+
+    @property
+    def rep_notify(self) -> bool | None:
+        """Replicated with an ``OnRep`` function (``RepNotify``); ``None`` when the flags are unknown."""
+        flags = self.property_flags
+        if flags is None:
+            return None
+        return bool(self.is_replicated and flags & PROPERTY_REP_NOTIFY)
+
+    @property
+    def rep_skip(self) -> bool | None:
+        """Excluded from the replication of its struct (``RepSkip``); ``None`` when the flags are unknown."""
+        flags = self.property_flags
+        if flags is None:
+            return None
+        return bool(flags & PROPERTY_REP_SKIP)
 
     @property
     def element_size(self) -> int:

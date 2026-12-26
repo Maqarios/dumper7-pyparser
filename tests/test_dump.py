@@ -4,6 +4,7 @@ import pytest
 
 from dumper7_pyparser import Dump, Function, Member, TypeKind, TypeRef
 from dumper7_pyparser._namespace import Namespace
+from dumper7_pyparser.chains import chain
 from dumper7_pyparser.models import Struct
 from dumper7_pyparser.__main__ import main
 
@@ -341,3 +342,41 @@ def test_package_version_matches_pyproject():
     found = re.search(r'^version\s*=\s*"([^"]+)"', pyproject.read_text(encoding="utf-8"), re.MULTILINE)
     assert found is not None, f"no version = \"...\" line in {pyproject}"
     assert dumper7_pyparser.__version__ == found.group(1)
+
+
+# -- property flags --------------------------------------------------------------
+
+
+def test_has_property_flags_is_false_without_flags(dump: Dump):
+    assert dump.has_property_flags is False
+    assert Dump().has_property_flags is False
+
+
+@pytest.mark.parametrize("kind", ["classes", "structs"])
+def test_has_property_flags_sees_an_own_member_of_a_class_or_struct(kind):
+    int_ = ["int32", "D", "", []]
+    entries = [{"A": [{"X": [int_, 0, 4, 1]}]}, {"B": [{"Y": [int_, 0, 4, 1, -1, 0]}]}]
+    assert Dump.from_raw(**{kind: entries}).has_property_flags is True
+
+
+def test_has_property_flags_is_computed_on_first_use_and_cached():
+    member = _m("X", "A")
+    d = _dump_of(_st("A", [member]))
+    member.property_flags = 0x20
+    assert d.has_property_flags is True
+    member.property_flags = None
+    assert d.has_property_flags is True
+    d._link()
+    assert d.has_property_flags is False
+
+
+def test_synthetic_members_have_unknown_property_flags():
+    d = Dump.from_raw(structs=[{"S": [{"O": [["TOptional", "D", "", [["int32", "D", "", []]]], 0, 8, 1, -1, 0x20]}]}])
+    pair = d.pair_struct(TypeRef("int32"), TypeRef("int32"))
+    optional = d.type_of(d.structs.S.O.type)
+    assert optional is not None
+    members = [*pair.members.values(), *optional.members.values()]
+    assert len(members) == 4
+    assert all(m.property_flags is None and m.is_replicated is None for m in members)
+    raw = chain(d, "S.O.@0x00:int32").hops[-1].member
+    assert raw is not None and raw.property_flags is None

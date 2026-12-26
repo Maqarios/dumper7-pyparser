@@ -71,7 +71,7 @@ def parse_struct_entry(name: str, body: Any, kind: TypeKind) -> Struct:
 def parse_member(owner: str, name: str, raw: Any) -> Member:
     where = f"{owner}.{name}"
     if not isinstance(raw, list) or len(raw) < 3:
-        raise DumpFormatError(f"{where}: expected [type, offset, size, arrayDim, bitOffset?], got {raw!r}")
+        raise DumpFormatError(f"{where}: expected [type, offset, size, arrayDim, bitOffset?, propertyFlags?], got {raw!r}")
     type_ref = TypeRef.from_raw(raw[0])
     offset = _int(raw[1], f"{where} offset")
     size = _int(raw[2], f"{where} size")
@@ -79,7 +79,10 @@ def parse_member(owner: str, name: str, raw: Any) -> Member:
     bit_offset = _int(raw[4], f"{where} bitOffset") if len(raw) > 4 else None
     if bit_offset is not None and bit_offset < 0:
         bit_offset = None
-    return Member(name, owner, type_ref, offset, size, array_dim, bit_offset)
+    property_flags = _int(raw[5], f"{where} propertyFlags") if len(raw) > 5 else None
+    if property_flags is not None and not 0 <= property_flags < 1 << 64:
+        raise DumpFormatError(f"{where} propertyFlags: expected an unsigned 64-bit integer, got {property_flags}")
+    return Member(name, owner, type_ref, offset, size, array_dim, bit_offset, property_flags)
 
 
 def parse_structs(data: list[Any], kind: TypeKind, *, label: str) -> Namespace[Struct]:

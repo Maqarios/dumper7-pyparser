@@ -24,8 +24,9 @@ class Dump:
     ``dump.offsets.OFFSET_GWORLD``          -> ``int``
     """
 
-    __slots__ = ("_families", "_gap_claims", "_gaps", "_observed_alignments", "_observed_optionals", "_observed_sizes", "_pairs",
-                 "_subclasses", "_synthetics", "classes", "enums", "functions", "info", "offsets", "source", "structs")
+    __slots__ = ("_families", "_gap_claims", "_gaps", "_has_property_flags", "_observed_alignments", "_observed_optionals",
+                 "_observed_sizes", "_pairs", "_subclasses", "_synthetics", "classes", "enums", "functions", "info", "offsets", "source",
+                 "structs")
 
     def __init__(
         self,
@@ -50,6 +51,7 @@ class Dump:
         self._link()
 
     def _link(self) -> None:
+        self._has_property_flags: bool | None = None
         self._observed_sizes: dict[str, int | None] | None = None
         self._observed_alignments: dict[str, int] | None = None
         self._observed_optionals: dict[TypeRef, int | None] = {}
@@ -113,6 +115,22 @@ class Dump:
         return cls(**parsed, info=Namespace(info, label="info"), source=source)
 
     # -- lookup -----------------------------------------------------------------
+
+    @property
+    def has_property_flags(self) -> bool:
+        """Whether any own member of a class or struct has :attr:`Member.property_flags`.
+
+        Computed on first use and cached; a dump without flags is the worst case, every member is looked at once.
+        """
+        found = self._has_property_flags
+        if found is None:
+            found = self._has_property_flags = any(
+                member.property_flags is not None
+                for namespace in (self.classes, self.structs)
+                for struct in namespace.values()
+                for member in struct.own_members.values()
+            )
+        return found
 
     def find_struct(self, name: str) -> Struct | None:
         """Class or struct by name (classes first)."""

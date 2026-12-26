@@ -44,6 +44,14 @@ pawn.find_member("Outer")                # (Member, declaring Struct)
 dump.subclasses(dump.classes.AActor)     # direct subclasses of AActor, classes first
 dump.family(dump.classes.AActor)         # AActor and everything deriving from it
 
+# replication flags (None when the dump does not say)
+dump.has_property_flags                  # True if any class or struct member has flags
+role = dump.classes.APawn.RemoteRole     # declared on AActor
+role.property_flags                      # raw EPropertyFlags, e.g. 0x20 (PROPERTY_NET is set)
+role.is_replicated                       # Net and not RepSkip
+role.rep_notify                          # replicated and RepNotify
+role.rep_skip                            # RepSkip
+
 # functions (own + inherited via attribute access)
 pawn.K2_DestroyActor.offset
 dump.functions.AActor.K2_SetActorLocation.signature
@@ -95,6 +103,13 @@ where `<Engine>` and `<Location>` come from that repo's `Games/GameList.json` (e
 
 ### Caveats
 
+- Replication flags need a dump whose member tuples carry them (a Dumper-7 build that writes `propertyFlags`).
+  Without them `property_flags` and the three properties built on it are `None` (unknown), which is not the same as
+  `0` (known, no flags). Synthetic members (optional, delegate, field path, pair, raw segments) are always `None`.
+- The flag is static. It does not prove that the actor (or component) replicates, who receives the value or who has
+  authority. "Not replicated" is not the same as "client-only": RPCs and derived state exist. An inline struct's
+  fields carry no `Net` flag of their own: whether they are sent depends on the member that holds the struct, and for
+  a struct with its own `NetSerialize`, a replicated holder does not mean every field is sent.
 - Current Dumper-7 never sets the `&` reference marker on parameters, so `Param.is_reference` is
   `False` for its output. Out-parameters are not distinguishable from the dump alone.
 - `TArray`, `TMap`, `TSubclassOf` and other templates have no definition in the dump, so
@@ -279,10 +294,14 @@ Each of `ClassesInfo.json`, `StructsInfo.json`, `EnumsInfo.json`, `FunctionsInfo
 
 | File | `data` entry |
 |---|---|
-| Classes / Structs | `{"Name": [{"__InheritInfo": ["Parent", ...]}, {"__MDKClassSize": n}, {"Member": [type, offset, size, arrayDim, bitOffset?]}, ...]}` |
+| Classes / Structs | `{"Name": [{"__InheritInfo": ["Parent", ...]}, {"__MDKClassSize": n}, {"Member": [type, offset, size, arrayDim, bitOffset?, propertyFlags?]}, ...]}` |
 | Enums | `{"EName": [[{"Value": n}, ...], "uint8"]}` |
 | Functions | `{"Owner": [{"Func": [returnType, [[type, "&" or "", "name"], ...], offset, "Flag\|Flag"]}, ...]}` |
 | Offsets | `["OFFSET_NAME", n]` |
+
+`propertyFlags` is the property's raw unsigned 64-bit `EPropertyFlags` as a number. When it is present, `bitOffset` is
+`-1` for a member that is no bitfield. The bits read here are exported as `PROPERTY_NET` (0x20), `PROPERTY_REP_SKIP`
+(0x80000000) and `PROPERTY_REP_NOTIFY` (0x100000000).
 
 A `type` is `[name, kind, extended, [subTypes...]]` where `kind` is `D`efault, `S`truct, `C`lass,
 `E`num or `F`unction and `extended` is `"*"` for pointers. Template arguments live in `subTypes`.
