@@ -1,8 +1,17 @@
 import pytest
 
-from dumper7_pyparser import Dump, DumpFormatError, TypeKind, TypeRef
+from dumper7_pyparser import (
+    PROPERTY_NET,
+    PROPERTY_REP_NOTIFY,
+    PROPERTY_REP_SKIP,
+    Dump,
+    DumpFormatError,
+    Member,
+    TypeKind,
+    TypeRef,
+)
 from dumper7_pyparser.types import HANDLE_FAMILIES, PLAIN_DEREF_FAMILIES
-from dumper7_pyparser._parse import parse_enums, parse_functions, parse_offsets, parse_structs
+from dumper7_pyparser._parse import parse_enums, parse_functions, parse_member, parse_offsets, parse_structs
 
 
 # -- TypeRef ---------------------------------------------------------------------
@@ -256,3 +265,58 @@ def test_old_ue4_delegate_names_parse_as_the_f_names(old, new, family):
 def test_other_names_are_not_aliased():
     for name in ("UObject", "UDelegateProperty", "UMulticastDelegateProperty_X", "FMulticastSparseDelegateProperty_"):
         assert TypeRef.from_raw([name, "C", "*", []]).name == name
+
+
+# -- property flags --------------------------------------------------------------
+
+_INT = ["int32", "D", "", []]
+
+
+def _member(*tail: object) -> Member:
+    return parse_member("S", "M", [_INT, 8, 4, *tail])
+
+
+@pytest.mark.parametrize(("tail", "bit_offset", "flags"), [
+    ((), None, None),
+    ((1,), None, None),
+    ((1, 3), 3, None),
+    ((1, -1), None, None),
+    ((1, -1, 0), None, 0),
+    ((1, 3, 0x20), 3, 0x20),
+    ((2, -1, 0x1_0000_0020), None, 0x1_0000_0020),
+    ((1, -1, (1 << 64) - 1), None, (1 << 64) - 1),
+])
+def test_member_tuple_of_four_five_and_six_elements(tail, bit_offset, flags):
+    m = _member(*tail)
+    assert (m.array_dim, m.bit_offset, m.property_flags) == (tail[0] if tail else 1, bit_offset, flags)
+
+
+@pytest.mark.parametrize("bad", [-1, 1 << 64, "0x20", 1.5, True, None, ["Net"]])
+def test_property_flags_must_be_an_unsigned_64_bit_integer(bad):
+    with pytest.raises(DumpFormatError, match=r"S\.M propertyFlags"):
+        _member(1, -1, bad)
+
+
+def test_member_shape_error_names_property_flags():
+    with pytest.raises(DumpFormatError, match=r"propertyFlags\?"):
+        parse_member("S", "M", [_INT, 8])
+
+
+@pytest.mark.parametrize(("flags", "replicated", "notify", "skip"), [
+    (None, None, None, None),
+    (0, False, False, False),
+    (PROPERTY_NET, True, False, False),
+    (PROPERTY_NET | PROPERTY_REP_NOTIFY, True, True, False),
+    (PROPERTY_REP_NOTIFY, False, False, False),
+    (PROPERTY_REP_SKIP, False, False, True),
+    (PROPERTY_NET | PROPERTY_REP_SKIP | PROPERTY_REP_NOTIFY, False, False, True),
+    ((1 << 56) | PROPERTY_NET, True, False, False),
+    (1 << 56, False, False, False),
+])
+def test_replication_properties(flags, replicated, notify, skip):
+    m = Member("M", "S", TypeRef("int32"), 0, 4, property_flags=flags)
+    assert (m.is_replicated, m.rep_notify, m.rep_skip) == (replicated, notify, skip)
+
+
+def test_property_flag_bits():
+    assert (PROPERTY_NET, PROPERTY_REP_SKIP, PROPERTY_REP_NOTIFY) == (0x20, 0x8000_0000, 0x1_0000_0000)
