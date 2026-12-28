@@ -161,6 +161,12 @@ class TypeRef:
         return text
 
 
+def compact_text(ref: TypeRef) -> str:
+    """``str(ref)`` without the spaces after commas (and without ``&``): the spelling a typed raw segment uses."""
+    args = f"<{','.join(compact_text(s) for s in ref.sub_types)}>" if ref.sub_types else ""
+    return f"{ref.name}{args}{ref.extended}"
+
+
 def unqualified(name: str) -> str:
     """The part of ``name`` after the last ``::``; a name without one is returned unchanged.
 
