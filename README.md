@@ -204,7 +204,8 @@ because `result_is_pointer` is true. The matching `Hop` has `deref=True` and `vi
   at +0x2C exceeds 128) and knows the live count as `Num - NumFreeIndices` (+0x08, +0x34). Each
   slot is `TSetElement<T> { T; int32 HashNextId; int32 HashIndex }`, so the stride
   (`chains.set_element_layout`) needs the element's alignment, which no Dumpspace records:
-  `chains.alignment` takes pointers, primitives and enums as exact, dump-defined structs from
+  `chains.alignment` takes pointers and primitives as exact, an enum as the size the dump's members of it have (else
+  its underlying type, which Dumper-7 derives from the values and may differ), dump-defined structs from
   their members (raised to 16 for the SIMD types `FQuat`/`FVector4`/`FPlane`/`FMatrix`/`FTransform`),
   and undefined types such as `FName`, `FText` or `TWeakObjectPtr` from the largest power of two
   dividing every offset the dump's own members of that type sit at (`dump.observed_alignment`).
@@ -245,6 +246,33 @@ because `result_is_pointer` is true. The matching `Hop` has `deref=True` and `vi
   target is any class of the dump and nothing checked it, so a runtime guard must verify the object really is of that
   class. For a cast hop `hop.type` and `hop.cast` are authoritative; the synthetic `hop.member.type` stays `void*`,
   and `hop.member.owner` is the placeholder `"<untyped memory>"` behind an uncast pointer (not a struct name).
+- Typed raw segment (opt-in): with `typed=True`, `chain`, `parse_path`, `raw_parts`, `raw_cast` and `raw_segment`
+  also take `@<offset>:Type[index](Cast)`, where `Type := Name | Name<Arg, ...>` and `Arg := Type` or `Type*`. The
+  segment stands for a member of that type at that offset, so indexes, casts, handles (still with `handles=True`) and
+  struct members work as on a reflected one, and the path may continue.
+
+  | path | meaning |
+  | --- | --- |
+  | `C.@0x2B4:FVector.X` | a member of a struct that starts at +0x2B4 |
+  | `C.@0x2B8:TArray<AActor*>[2](APawn).Health` | element 2 of an array header at +0x2B8, cast, then a member |
+  | `C.@0x2C0:TWeakObjectPtr<AActor*>` | a handle; descending through it needs `handles=True` |
+  | `C.@0x2C8:FName` | likewise `FString`, `FText`, an enum, `TSoftObjectPtr<..>`, `TSubclassOf<..>` |
+  | `C.@0x2D0:TMap<FName,int32>[0].Value` | the value in a map slot |
+
+  A name is, in this order, a scalar of `RAW_TYPES`, a struct, an enum or a type the dump's members use; a class is
+  taken only as a pointer inside a template (`AActor*`), and `A::B` names resolve as elsewhere. Refused with a
+  `ChainError`: unknown or ambiguous names, a class by value, a top-level `*` (`@<offset>:ptr(UFoo)` stays the only
+  pointer spelling), `ptr` inside a template, a wrong number of template arguments, and a type that cannot be sized.
+  `TWeakObjectPtr`, `TSoftObjectPtr`, `TSoftClassPtr`, `TLazyObjectPtr`, `TSubclassOf` and `TScriptInterface` take
+  only a class pointer. A struct pointer that is an element, key or value of a typed container may end a path but not
+  be followed: nothing can verify what it points at.
+  The size is `chains.element_size`'s; a `TArray` (16) and a `TWeakObjectPtr` (8) the dump has no member of take
+  those sizes. The segment must fit the struct like a scalar one (no bound behind an uncast `ptr`). Canonical text
+  has no spaces (`TMap<FName,int32>`; spaces after commas are accepted) and uses the names the dump resolved
+  (`FHitResult` becomes `Engine::FHitResult`), and `Chain.path` parses back to an equal chain. `Hop.raw` of the segment's hop is that type text. The dump cannot say the bytes hold such a value: reading
+  is the caller's guess, and writing more so. `Chain.through_raw` is true when a hop other than the last is raw.
+  `Chain.through_raw_pointer` is also true when a typed segment, or a member of the struct it names, is followed as
+  a pointer or handle before the last hop. Without `typed` (the default) none of this changes anything.
 - `TSubclassOf<X>` and `TScriptInterface<X>` members are descended like pointers with no opt-in: the first 8
   bytes are an address, and the next member is looked up in the dump's `UClass` (not `X`) respectively
   `UObject` (not the interface). A cast on such a hop is checked against that class.

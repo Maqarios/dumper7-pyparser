@@ -9,7 +9,7 @@ from typing import Any
 from . import _io, _parse
 from ._namespace import EMPTY, Namespace
 from .models import EnumDef, FileInfo, Function, Gap, GapKind, Member, Struct
-from .types import SYNTHETIC_TYPES, TypeKind, TypeRef
+from .types import SYNTHETIC_TYPES, TypeKind, TypeRef, compact_text
 
 _KINDS = ("classes", "structs", "enums", "functions", "offsets")
 
@@ -24,9 +24,9 @@ class Dump:
     ``dump.offsets.OFFSET_GWORLD``          -> ``int``
     """
 
-    __slots__ = ("_families", "_gap_claims", "_gaps", "_has_property_flags", "_observed_alignments", "_observed_optionals",
-                 "_observed_sizes", "_pairs", "_subclasses", "_synthetics", "classes", "enums", "functions", "info", "offsets", "source",
-                 "structs")
+    __slots__ = ("_families", "_gap_claims", "_gaps", "_has_property_flags", "_member_types", "_observed_alignments",
+                 "_observed_optionals", "_observed_sizes", "_pairs", "_subclasses", "_synthetics", "classes", "enums", "functions", "info",
+                 "offsets", "source", "structs")
 
     def __init__(
         self,
@@ -52,6 +52,7 @@ class Dump:
 
     def _link(self) -> None:
         self._has_property_flags: bool | None = None
+        self._member_types: tuple[dict[str, TypeRef], dict[str, TypeKind]] | None = None
         self._observed_sizes: dict[str, int | None] | None = None
         self._observed_alignments: dict[str, int] | None = None
         self._observed_optionals: dict[TypeRef, int | None] = {}
@@ -484,10 +485,34 @@ class Dump:
                             sizes[name] = None
                         if name == "TOptional" and optionals.setdefault(ref, member.size) != member.size:
                             optionals[ref] = None
-        self._observed_sizes = sizes
         self._observed_alignments = aligns
         self._observed_optionals = optionals
+        self._observed_sizes = sizes            # last: another thread takes it being set to mean all three are
         return sizes, aligns
+
+    def _member_type_index(self) -> tuple[dict[str, TypeRef], dict[str, TypeKind]]:
+        """``(compact text -> TypeRef, type name -> kind)`` over every own member's type and its template arguments.
+
+        The first occurrence in dump order wins. What typed raw segments (:func:`dumper7_pyparser.chains.chain`) take
+        their refs and kind letters from. Built on first use, never changed afterwards.
+        """
+        index = self._member_types
+        if index is None:
+            refs: dict[str, TypeRef] = {}
+            kinds: dict[str, TypeKind] = {}
+            seen: set[TypeRef] = set()
+            stack = [m.type for ns in (self.classes, self.structs) for s in ns.values() for m in s.own_members.values()]
+            stack.reverse()
+            while stack:
+                ref = stack.pop()
+                if ref in seen:
+                    continue
+                seen.add(ref)
+                refs.setdefault(compact_text(ref), ref)
+                kinds.setdefault(ref.name, ref.kind)
+                stack.extend(reversed(ref.sub_types))
+            index = self._member_types = (refs, kinds)
+        return index
 
     def observed_size_of(self, ref: TypeRef) -> int | None:
         """Byte size the dump's members give this exact type, or ``None``.

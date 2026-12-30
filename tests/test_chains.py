@@ -1,9 +1,12 @@
+import random
 import shutil
+from functools import partial
 
 import pytest
 
 from dumper7_pyparser import Dump, load_dump
-from dumper7_pyparser.models import Struct
+from dumper7_pyparser._namespace import Namespace
+from dumper7_pyparser.models import EnumDef, Member, Struct
 from dumper7_pyparser.__main__ import main
 from dumper7_pyparser.chains import (
     RAW_POINTER, RAW_TYPES, Chain, ChainError, alignment, chain, element_size, find_paths, pair_layout, pair_struct, parse_path,
@@ -489,10 +492,51 @@ def test_enum_with_unknown_underlying_type_and_no_observed_size():
     assert alignment(d, ref) == 1
 
 
-def test_enum_with_primitive_underlying_type_uses_it_for_size_and_alignment():
+def test_enum_with_primitive_underlying_type_uses_it_for_size_and_alignment_when_no_member_says_otherwise():
     for underlying, expected in (("uint8", 1), ("int32", 4)):
-        d, ref = _enum_dump(underlying, 8)          # the observed size is ignored when the enum is usable
+        d, ref = _enum_dump(underlying, None)
         assert element_size(d, ref) == expected and alignment(d, ref) == expected
+
+
+@pytest.mark.parametrize("underlying, member", [("uint16", 1), ("uint8", 4), ("int32", 1)])
+def test_the_size_the_members_have_beats_the_enum_underlying_type(underlying, member):
+    d, ref = _enum_dump(underlying, member)
+    assert element_size(d, ref) == member and alignment(d, ref) == member
+
+
+def _sized_enum_dump(*member_sizes):
+    """``EMode`` says uint16; ``FSeen`` has one plain member of it per entry of ``member_sizes``. ``AHolder`` has containers of it."""
+    mode = TypeRef("EMode", "E")
+
+    def template(n, *args):
+        return TypeRef(n, "D", "", args)
+
+    d = _model_dump(
+        _sizes={"AHolder": 0x200},
+        FSeen=[(f"M{i}", mode, 8 * i, size) for i, size in enumerate(member_sizes)],
+        AHolder=[("List", template("TArray", mode), 0x00, 16), ("Set", template("TSet", mode), 0x10, 80),
+                 ("Map", template("TMap", mode, mode), 0x60, 80)],
+    )
+    enum = EnumDef("EMode", "uint16", Namespace({"A": 0}, label="EMode"))
+    return Dump(structs=d.structs, enums=Namespace({"EMode": enum}, label="enums")), mode
+
+
+def test_enum_member_size_reaches_single_values_and_container_strides():
+    d, mode = _sized_enum_dump(1)
+    assert element_size(d, mode) == 1 and alignment(d, mode) == 1
+    assert chain(d, "AHolder.@0x100:EMode", typed=True).hops[0].member.size == 1
+    for typed, path in ((False, "AHolder.List[3]"), (True, "AHolder.@0x100:TArray<EMode>[3]")):
+        assert chain(d, path, typed=typed).offsets[-1] == 3
+    assert set_element_layout(d, mode) == (1, 1, 12) and chain(d, "AHolder.Set[2]").offsets == [0x10, 24]
+    layout = pair_layout(d, mode, mode)
+    assert (layout.value_offset, layout.size, layout.align) == (1, 2, 1) and chain(d, "AHolder.Map[1].Value").offsets == [0x60, 13]
+
+
+@pytest.mark.parametrize("member_sizes", [(), (1, 4)])
+def test_enum_without_one_member_size_falls_back_to_the_underlying_type(member_sizes):
+    d, mode = _sized_enum_dump(*member_sizes)
+    assert element_size(d, mode) == 2 and alignment(d, mode) == 2
+    assert chain(d, "AHolder.List[3]").offsets == [0, 6]
 
 
 # -- raw offset segments --------------------------------------------------------------------
@@ -1490,3 +1534,387 @@ def test_old_ue4_delegate_names_get_the_synthetic_delegate_struct():
     assert d.classes.AOwner.members["Multi"].type.family == "multicast_delegate"
     assert chain(d, "AOwner.Single.FunctionName").offsets == [8]
     assert chain(d, "AOwner.Multi[1].FunctionName").offsets == [0x10, 16 + 8]
+
+
+# -- typed raw segments (typed=True) ----------------------------------------------------------------
+
+
+def _typed_dump():
+    """``AHolder`` is 0x400 unreflected bytes past its first members. ``Samples`` only give the dump's member types (sizes, kinds)."""
+    i32, f32, name = TypeRef("int32"), TypeRef("float"), TypeRef("FName", "S")
+    actor_ptr = TypeRef("AActor", "C", "*")
+
+    def template(n, *args, kind="D"):
+        return TypeRef(n, kind, "", args)
+
+    d = _model_dump(
+        _sizes={"UObject": 0x28, "AActor": 0x40, "APawn": 0x60, "AHolder": 0x400, "FVector": 0xC, "FMeta": 0x10, "Samples": 0x200,
+                "A::FDup": 4, "B::FDup": 4, "Pkg::FOnly": 4, "UClass": 0x40},
+        _classes=("UObject", "UClass", "AActor", "APawn", "AHolder", "Samples"),
+        _parents={"APawn": ("AActor", "UObject"), "AActor": ("UObject",)},
+        UObject=[], UClass=[],
+        AActor=[("Health", i32, 0x30, 4)],
+        APawn=[("Ammo", i32, 0x44, 4)],
+        AHolder=[("Count", i32, 0, 4), ("Ptr", actor_ptr, 0x8, 8), ("Opaque", TypeRef("FOpaque", "S"), 0x10, 0x20)],
+        FVector=[("X", f32, 0, 4), ("Y", f32, 4, 4), ("Z", f32, 8, 4)],
+        FMeta=[("Target", actor_ptr, 0, 8), ("Id", i32, 8, 4)],
+        Samples=[
+            ("Name", name, 0x00, 8),
+            ("Arr", template("TArray", actor_ptr, kind="S"), 0x10, 16),
+            ("Weak", template("TWeakObjectPtr", actor_ptr), 0x20, 8),
+            ("Text", TypeRef("FText"), 0x30, 0x18),
+            ("Soft", template("TSoftObjectPtr", actor_ptr), 0x50, 0x28),
+            ("Class", template("TSubclassOf", actor_ptr, kind="C"), 0x80, 8),
+            ("Iface", template("TScriptInterface", actor_ptr, kind="C"), 0xA0 + 0x50, 16),
+            ("Map", template("TMap", name, TypeRef("FVector", "S"), kind="C"), 0x90, 80),
+            ("Path", template("TFieldPath", TypeRef("FProperty", "S")), 0xE0, 32),
+        ],
+        **{"A::FDup": [], "B::FDup": [], "Pkg::FOnly": []},
+    )
+    color = EnumDef("EColor", "uint8", Namespace({"Red": 0}, label="EColor"))
+    return Dump(classes=d.classes, structs=d.structs, enums=Namespace({"EColor": color}, label="enums"))
+
+
+def test_typed_struct_segment_and_its_members():
+    d = _typed_dump()
+    c = chain(d, "AHolder.@0x2B4:FVector.X", typed=True)
+    assert c.offsets == [0x2B4] and c.path == "AHolder.@0x2B4:FVector.X" and c.result_type == TypeRef("float")
+    assert [(h.raw, h.deref) for h in c.hops] == [("FVector", False), (None, False)]
+    assert c.hops[0].member.owner == "AHolder" and c.hops[0].member.size == 0xC and c.hops[0].type == TypeRef("FVector", "S")
+
+
+def test_typed_tarray_segment_with_index_and_cast():
+    d = _typed_dump()
+    c = chain(d, "AHolder.@0x2B8:TArray<AActor*>[2](APawn).Health", typed=True)
+    assert c.path == "AHolder.@0x2B8:TArray<AActor*>[2](APawn).Health"
+    assert c.offsets == [0x2B8, 0x10, 0x30]
+    assert [h.raw for h in c.hops] == ["TArray<AActor*>", None, None]
+    assert c.hops[0].type is d.classes.Samples.Arr.type and c.hops[1].cast is d.classes.APawn
+    assert c.through_raw and c.through_raw_pointer
+    header = chain(d, "AHolder.@0x2B8:TArray<AActor*>", typed=True)
+    assert header.offsets == [0x2B8] and not header.through_raw and not header.through_raw_pointer
+    assert header.hops[0].raw == "TArray<AActor*>" and not header.result_is_pointer
+
+
+def test_typed_weak_segment_needs_handles_to_continue():
+    d = _typed_dump()
+    plain = chain(d, "AHolder.@0x2C0:TWeakObjectPtr<AActor*>", typed=True)
+    assert plain.handles == () and not plain.result_is_pointer and plain.hops[0].raw == "TWeakObjectPtr<AActor*>"
+    with pytest.raises(ChainError, match="not a class or struct"):
+        chain(d, "AHolder.@0x2C0:TWeakObjectPtr<AActor*>.Health", typed=True)
+    c = chain(d, "AHolder.@0x2C0:TWeakObjectPtr<AActor*>.Health", typed=True, handles=True)
+    assert c.offsets == [0x2C0, 0x30] and c.handles == (0,) and c.through_raw and c.through_raw_pointer
+    assert c.hops[0].via == "weak" and c.hops[0].raw is not None
+    cast = chain(d, "AHolder.@0x2C0:TWeakObjectPtr<AActor*>(APawn).Ammo", typed=True, handles=True)
+    assert cast.hops[0].cast is d.classes.APawn and cast.hops[0].raw == "TWeakObjectPtr<AActor*>"
+
+
+@pytest.mark.parametrize("type_, size", [
+    ("FName", 8), ("FText", 0x18), ("FString", 16), ("FVector", 0xC), ("EColor", 1), ("FMeta", 0x10),
+    ("TArray<AActor*>", 16), ("TArray<int32>", 16), ("TWeakObjectPtr<AActor*>", 8), ("TSoftObjectPtr<AActor*>", 0x28),
+    ("TSubclassOf<AActor*>", 8), ("TMap<FName,FVector>", 80), ("TFieldPath<FProperty>", 32), ("TArray<TArray<EColor>>", 16),
+    ("Pkg::FOnly", 4),
+])
+def test_typed_segment_sizes_and_round_trip(type_, size):
+    d = _typed_dump()
+    c = chain(d, f"AHolder.@0x100:{type_}", typed=True)
+    assert c.hops[0].member.size == size and c.hops[0].raw == type_ and c.path == f"AHolder.@0x100:{type_}"
+    assert chain(d, c.path, typed=True) == c
+    with pytest.raises(ChainError, match="AHolder is 0x400 bytes"):
+        chain(d, f"AHolder.@0x{0x400 - size + 1:X}:{type_}", typed=True)
+    assert chain(d, f"AHolder.@0x{0x400 - size:X}:{type_}", typed=True).offsets == [0x400 - size]
+
+
+def test_typed_map_value_and_spaces_after_commas():
+    d = _typed_dump()
+    c = chain(d, "AHolder.@0x100:TMap<FName,  FVector>[1].Value.Y", typed=True)
+    assert c.path == "AHolder.@0x100:TMap<FName,FVector>[1].Value.Y" and c.hops[0].type is d.classes.Samples.Map.type
+    assert chain(d, c.path, typed=True) == c
+    token = parse_path(c.path, typed=True)[1]
+    assert token == ("@0x100:TMap<FName,FVector>", 1, None)
+    assert parse_path("A.@256:TMap<FName, FVector>", typed=True)[1] == ("@0x100:TMap<FName,FVector>", None, None)
+
+
+def test_typed_pointer_inside_a_typed_struct_counts_as_through_raw_pointer():
+    c = chain(_typed_dump(), "AHolder.@0x100:FMeta.Target.Health", typed=True)
+    assert c.offsets == [0x100, 0x30] and [h.raw for h in c.hops] == ["FMeta", None, None]
+    assert c.through_raw and c.through_raw_pointer
+    value = chain(_typed_dump(), "AHolder.@0x100:FMeta.Id", typed=True)
+    assert value.through_raw and not value.through_raw_pointer
+    before = chain(_typed_dump(), "AHolder.Ptr.@0x34:FName", typed=True)
+    assert not before.through_raw and not before.through_raw_pointer
+
+
+def test_typed_segments_behind_raw_pointers():
+    d = _typed_dump()
+    native = chain(d, "AHolder.@0x20:ptr.@0x10000:FVector.X", typed=True)
+    assert native.offsets == [0x20, 0x10000] and native.hops[1].member.owner == "<untyped memory>"
+    assert [h.raw for h in native.hops] == ["ptr", "FVector", None]
+    arr = chain(d, "AHolder.@0x20:ptr.@0x8:TArray<AActor*>[0].Health", typed=True)
+    assert arr.offsets == [0x20, 0x8, 0x0, 0x30]
+    cast = chain(d, "AHolder.@0x20:ptr(APawn).@0x50:FName", typed=True)
+    assert cast.offsets == [0x20, 0x50] and cast.hops[1].member.owner == "APawn"
+    with pytest.raises(ChainError, match="APawn is 0x60 bytes"):
+        chain(d, "AHolder.@0x20:ptr(APawn).@0x5C:FName", typed=True)
+    with pytest.raises(ChainError, match="untyped memory"):
+        chain(d, "AHolder.@0x20:ptr.Health", typed=True)
+    after = chain(d, "AHolder.@0x20:ptr.@0x8:FVector.@0x4:float", typed=True)
+    assert after.offsets == [0x20, 0xC]
+    opaque = chain(d, "AHolder.Opaque.@0x8:FVector.Z", typed=True)
+    assert opaque.offsets == [0x20] and opaque.hops[1].member.owner == "AHolder"
+    with pytest.raises(ChainError, match="is 0x20 bytes"):
+        chain(d, "AHolder.Opaque.@0x18:FVector", typed=True)
+
+
+@pytest.mark.parametrize("path, match", [
+    ("AHolder.@0x10:Nope", "unknown type name 'Nope'"),
+    ("AHolder.@0x10:TArray<Nope*>", "unknown type name 'Nope'"),
+    ("AHolder.@0x10:FDup", "ambiguous"),
+    ("AHolder.@0x10:AActor", "class by value"),
+    ("AHolder.@0x10:TArray<AActor>", "class by value"),
+    ("AHolder.@0x10:AActor*", r"top-level '\*'"),
+    ("AHolder.@0x10:int32*", r"top-level '\*'"),
+    ("AHolder.@0x10:TArray<ptr>", "ptr"),
+    ("AHolder.@0x10:ptr<int32>", "ptr"),
+    ("AHolder.@0x10:TArray", "takes 1 template argument"),
+    ("AHolder.@0x10:TMap<FName>", "takes 2 template argument"),
+    ("AHolder.@0x10:FVector<int32>", "takes no template arguments"),
+    ("AHolder.@0x10:TArray<int32>*", r"top-level '\*'"),
+    ("AHolder.@0x10:TArray<TArray<int32>*>", "pointer"),
+    ("AHolder.@0x10:TSet<FName>", "cannot be sized"),
+    ("AHolder.@0x10:TOptional<int32>", "cannot be sized"),
+    ("AHolder.@0x10:FProperty", "cannot be sized"),
+    ("AHolder.@0x10:TArray<", "bad path element"),
+    ("AHolder.@0x10:TArray<int32> ", None),
+    ("AHolder.@0x10:TArray<int32>x", "bad path element"),
+    ("AHolder.@0x10:TArray< int32>", "bad path element"),
+    ("AHolder.@0x10:int32[0]", "bad path element"),
+    ("AHolder.@0x10:float(APawn)", "bad path element"),
+    ("AHolder.@0x10:ptr[0]", "bad path element"),
+    ("AHolder.@0x10:FVector[0]", "not an indexable array"),
+    ("AHolder.@0x10:FVector(APawn)", "nothing to cast"),
+    ("@0x10:FVector.X", "cannot start with a raw segment"),
+    ("AHolder.@0x100000000:FVector", "bad path element"),
+    ("AHolder.@0x10:" + "TArray<" * 200 + "int32" + ">" * 200, "bad path element"),
+])
+def test_typed_refusals(path, match):
+    if match is None:                                             # the path is stripped as a whole, as without typed
+        assert chain(_typed_dump(), path, typed=True).hops[0].raw == "TArray<int32>"
+        return
+    with pytest.raises(ChainError, match=match):
+        chain(_typed_dump(), path, typed=True)
+
+
+@pytest.mark.parametrize("token", [
+    "@0x10:FVector", "@0x10:FName", "@0x10:TArray<AActor*>", "@0x10:TMap<FName,FVector>[0]", "@0x10:TWeakObjectPtr<AActor*>(APawn)",
+])
+def test_without_typed_a_typed_segment_is_refused_as_before(token):
+    assert raw_parts(token) is None and raw_cast(token) is None
+    with pytest.raises(ChainError, match=r"a raw segment is @<offset>:<type>.*only ptr takes a cast"):
+        parse_path(f"A.{token}")
+    with pytest.raises(ChainError, match=r"a raw segment is @<offset>:<type>"):
+        chain(_typed_dump(), f"AHolder.{token}")
+    with pytest.raises(ChainError, match="bad raw type"):
+        raw_segment(0x10, "FVector")
+
+
+def test_typed_builders():
+    assert raw_segment(16, "TMap<FName, FVector>", typed=True) == "@0x10:TMap<FName,FVector>"
+    assert raw_segment(16, "TWeakObjectPtr<AActor*>", "APawn", typed=True) == "@0x10:TWeakObjectPtr<AActor*>(APawn)"
+    assert raw_segment(4, "float", typed=True) == "@0x04:float" and raw_segment(4, "ptr", "UFoo", typed=True) == "@0x04:ptr(UFoo)"
+    token = "@16:TArray<AActor*>[2](APawn)"
+    assert raw_parts(token, typed=True) == (16, "TArray<AActor*>") and raw_cast(token, typed=True) == "APawn"
+    assert raw_parts("@0x10:FName", typed=True) == (16, "FName") and raw_cast("@0x10:FName", typed=True) is None
+    assert raw_parts("@0x10:AActor*", typed=True) is None and raw_parts("Health", typed=True) is None
+    assert raw_parts("@0x10:float(APawn)", typed=True) is None
+    for bad, match in (("TArray<", "bad raw type"), ("AActor*", r"top-level '\*'"), ("TArray<int32>[0]", "bad raw type")):
+        with pytest.raises(ChainError, match=match):
+            raw_segment(0, bad, typed=True)
+    with pytest.raises(ChainError, match="takes no cast"):
+        raw_segment(0, "float", "UFoo", typed=True)
+    with pytest.raises(ChainError, match="bad cast"):
+        raw_segment(0, "FName", "not a name", typed=True)
+
+
+def test_typed_fallback_sizes_when_the_dump_never_has_the_type():
+    d = _model_dump(_sizes={"AHolder": 0x40}, _classes=("AHolder", "AActor"), AActor=[], AHolder=[])
+    assert chain(d, "AHolder.@0x00:TArray<AActor*>", typed=True).hops[0].member.size == 16
+    assert chain(d, "AHolder.@0x00:TWeakObjectPtr<AActor*>", typed=True).hops[0].member.size == 8
+    with pytest.raises(ChainError, match="cannot be sized"):
+        chain(d, "AHolder.@0x00:TSoftObjectPtr<AActor*>", typed=True)
+
+
+def test_typed_type_index_is_built_once_and_only_for_typed_segments():
+    d = _typed_dump()
+    chain(d, "AHolder.@0x10:int32", typed=True)
+    chain(d, "AHolder.@0x10:ptr(APawn)", typed=True)
+    assert d._member_types is None
+    chain(d, "AHolder.@0x10:FName", typed=True)
+    built = d._member_types
+    chain(d, "AHolder.@0x10:FText", typed=True)
+    assert built is not None and d._member_types is built
+
+
+@pytest.mark.parametrize("path", ["AHolder.@0x7A0:ptr(UFoo).Member", "AHolder.@0x7A0:ptr", "AHolder.Inline.@0x04:int32"])
+def test_typed_leaves_raw_scalar_and_pointer_chains_alike(path):
+    d = _ptr_dump()
+    assert chain(d, path, typed=True) == chain(d, path)
+
+
+@pytest.mark.parametrize("path, through", [("AHolder.@0x7A0:ptr", False), ("AHolder.@0x7A0:ptr.@0x18:int32", True), ("AHolder.Count", False),
+                                           ("AHolder.Inline.@0x04:int32", False)])
+def test_chain_through_raw(path, through):
+    assert chain(_ptr_dump(), path).through_raw is through
+
+
+# -- typed raw segments: hardening ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("path", [
+    "AHolder.@0x10:TArray<int32>[" + "9" * 5000 + "]",
+    "AHolder.@0x10:TArray<int32>[12345678901]",
+    "AHolder.@0x10:TArray<int32>[\u0661]",
+])
+def test_typed_index_is_at_most_ten_ascii_digits(path):
+    with pytest.raises(ChainError, match="bad path element"):
+        chain(_typed_dump(), path, typed=True)
+    assert raw_parts(path.split(".")[1], typed=True) is None and raw_cast(path.split(".")[1], typed=True) is None
+
+
+@pytest.mark.parametrize("index", ["9" * 5000, "12345678901", "\u0661"])
+def test_member_index_is_at_most_ten_ascii_digits(index):
+    with pytest.raises(ChainError, match="bad path element"):
+        parse_path(f"A.B[{index}]")
+
+
+def test_random_typed_paths_only_ever_raise_chain_error():
+    d, rng = _typed_dump(), random.Random(20261228)
+    names = ["int32", "float", "ptr", "FVector", "FMeta", "EColor", "AActor", "APawn", "FName", "FText", "FDup", "Nope", "FProperty",
+             "TArray", "TSet", "TMap", "TPair", "TWeakObjectPtr", "TSubclassOf", "TOptional", "TFieldPath", "FDelegateProperty_"]
+
+    def type_text(depth):
+        name = rng.choice(names)
+        args = f"<{rng.choice([',', ', ']).join(type_text(depth + 1) for _ in range(rng.randint(1, 2)))}>" if depth < 3 and \
+            rng.random() < 0.4 else ""
+        return name + args + ("*" if rng.random() < 0.25 else "")
+
+    tail = ["Health", "Value", "Key", "X", "Object", "[0]", "(APawn)", "@0x4:float", "@0x0:FName", "@0x8:ptr"]
+    for _ in range(4000):
+        path = f"AHolder.@0x{rng.randrange(0x500):X}:{type_text(0)}"
+        for _ in range(rng.randint(0, 3)):
+            piece = rng.choice(tail)
+            path += piece if piece[0] in "[(" else "." + piece
+        if rng.random() < 0.3:
+            at = rng.randrange(len(path))
+            path = path[:at] + rng.choice(["<", ">", ",", "*", ".", ":", "@", "[", "]", "(", " ", "9" * 30]) + path[at + 1:]
+        for call in (partial(chain, d, path, typed=True, handles=True), partial(parse_path, path, typed=True),
+                     partial(raw_parts, path.split(".", 1)[-1], typed=True)):
+            try:
+                call()
+            except ChainError:
+                pass
+
+
+@pytest.mark.parametrize("path, message", [
+    ("AHolder.@0x30:FText.@0x14:int64", "is 0x18 bytes"),
+    ("AHolder.@0x10:FMeta.@0xE:int32", "FMeta is 0x10 bytes"),
+])
+def test_bounds_behind_a_typed_segment(path, message):
+    with pytest.raises(ChainError, match=message):
+        chain(_typed_dump(), path, typed=True)
+
+
+@pytest.mark.parametrize("path, raws, through", [
+    ("AHolder.@0x10:TSubclassOf<AActor*>", ["TSubclassOf<AActor*>"], False),
+    ("AHolder.@0x10:TSubclassOf<AActor*>.@0x00:int32", ["TSubclassOf<AActor*>", "int32"], True),
+    ("AHolder.@0x10:TScriptInterface<AActor*>", ["TScriptInterface<AActor*>"], False),
+    ("AHolder.@0x10:TScriptInterface<AActor*>.@0x00:int32", ["TScriptInterface<AActor*>", "int32"], True),
+    ("AHolder.@0x10:TSet<EColor>[1]", ["TSet<EColor>", None], True),
+    ("AHolder.@0x10:TMap<FName,FVector>[1].Key", ["TMap<FName,FVector>", None, None], True),
+    ("AHolder.@0x10:TArray<TWeakObjectPtr<AActor*>>[0](APawn).Ammo", ["TArray<TWeakObjectPtr<AActor*>>", None, None], True),
+    ("AHolder.@0x10:FMeta.@0x08:EColor", ["FMeta", "EColor"], False),
+    ("AHolder.@0x10:FMeta.@0x00:TArray<AActor*>[0].Health", ["FMeta", "TArray<AActor*>", None, None], True),
+])
+def test_typed_hops_keep_raw_and_through_raw_pointer(path, raws, through):
+    d = _struct_pointer_dump()
+    c = chain(d, path, typed=True, handles=True)
+    assert [h.raw for h in c.hops] == raws and c.through_raw_pointer is through and c.path == path
+    assert chain(d, c.path, typed=True, handles=True) == c
+
+
+@pytest.mark.parametrize("template", ["TWeakObjectPtr", "TSoftObjectPtr", "TSoftClassPtr", "TLazyObjectPtr", "TSubclassOf",
+                                      "TScriptInterface"])
+@pytest.mark.parametrize("argument", ["FVector*", "int32", "FName"])
+def test_typed_object_templates_take_only_a_class_pointer(template, argument):
+    with pytest.raises(ChainError, match=f"{template} takes a class pointer"):
+        chain(_typed_dump(), f"AHolder.@0x10:{template}<{argument}>", typed=True)
+    with pytest.raises(ChainError, match=f"{template} takes a class pointer"):
+        chain(_typed_dump(), f"AHolder.@0x10:TArray<{template}<{argument}>>", typed=True)
+
+
+@pytest.mark.parametrize("path", [
+    "AHolder.@0x10:TArray<FVector*>[0].X",
+    "AHolder.@0x10:TArray<FVector*>[0].@0x0:float",
+    "AHolder.@0x10:TArray<FVector*>[0].@0x0:FName",
+    "AHolder.@0x10:TArray<FVector*>[0].@0x0:ptr",
+    "AHolder.@0x10:TSet<FVector*>[0].X",
+    "AHolder.@0x10:TMap<FVector*,int32>[0].Key.X",
+    "AHolder.@0x10:TMap<int32,FVector*>[0].Value.X",
+    "AHolder.@0x10:TPair<int32,FVector*>.Value.X",
+    "AHolder.@0x10:TArray<TPair<int32,FVector*>>[0].Value.X",
+])
+def test_a_struct_pointer_from_a_typed_container_is_not_followed(path):
+    with pytest.raises(ChainError, match="cannot be verified"):
+        chain(_struct_pointer_dump(), path, typed=True)
+
+
+@pytest.mark.parametrize("path", [
+    "AHolder.@0x10:TArray<FVector*>[0]", "AHolder.@0x10:TMap<int32,FVector*>[0].Value", "AHolder.@0x10:TMap<FVector*,int32>[0].Value",
+    "AHolder.@0x10:TArray<AActor*>[0].Health", "AHolder.@0x10:FMeta.Where.X", "AHolder.@0x10:TArray<FMeta>[0].Where.X",
+    "AHolder.@0x10:TMap<int32,FMeta>[0].Value.Where.X", "AHolder.Vectors[0].X",
+])
+def test_struct_pointers_may_be_listed_and_reflected_ones_followed(path):
+    assert chain(_struct_pointer_dump(), path, typed=True).path == path
+
+
+def _struct_pointer_dump():
+    """``_typed_dump`` with a ``FMeta`` that reflects a struct pointer, an ``AHolder`` that reflects an array of them and a
+    ``TSet`` member somewhere, which gives ``TSet`` its observed size."""
+    d = _typed_dump()
+    where = TypeRef("FVector", "S", "*")
+    meta = Struct("FMeta", TypeKind.STRUCT, 0x10, (), Namespace({"Where": Member("Where", "FMeta", where, 0, 8)}, label="FMeta"))
+    holder = Struct("AHolder", TypeKind.CLASS, 0x400, (), Namespace(
+        {"Vectors": Member("Vectors", "AHolder", TypeRef("TArray", "D", "", (where,)), 0x40, 16)}, label="AHolder"))
+    sets = Struct("FSets", TypeKind.STRUCT, 80, (), Namespace(
+        {"S": Member("S", "FSets", TypeRef("TSet", "D", "", (TypeRef("int32"),)), 0, 80)}, label="FSets"))
+    return Dump(classes=Namespace({**d.classes, "AHolder": holder}, label="classes"),
+                structs=Namespace({**d.structs, "FMeta": meta, "FSets": sets}, label="structs"), enums=d.enums)
+
+
+@pytest.mark.parametrize("written, resolved", [
+    ("FOnly", "Pkg::FOnly"), ("TArray<FOnly>", "TArray<Pkg::FOnly>"), ("TMap<FOnly, FOnly*>", "TMap<Pkg::FOnly,Pkg::FOnly*>"),
+])
+def test_the_canonical_text_uses_the_resolved_name(written, resolved):
+    d = _typed_dump()
+    c = chain(d, f"AHolder.@0x100:{written}", typed=True)
+    name = f"@0x100:{resolved}"
+    assert c.path == f"AHolder.{name}" and c.hops[0].raw == resolved and c.hops[0].member.name == name and c.hops[0].label == name
+    assert chain(d, c.path, typed=True) == c and chain(d, f"AHolder.@0x100:{resolved}", typed=True) == c
+
+
+def test_observed_sizes_are_published_last():
+    """Another thread takes ``_observed_sizes`` being set to mean that every observed table is there."""
+    order = []
+
+    class Spy(Dump):
+        __slots__ = ()
+
+        def __setattr__(self, name, value):
+            if name.startswith("_observed") and value:
+                order.append(name)
+            super().__setattr__(name, value)
+
+    d = Spy(structs=_typed_dump().structs)
+    order.clear()
+    d.observed_size("FName")
+    assert order[-1] == "_observed_sizes"
